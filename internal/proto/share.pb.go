@@ -523,7 +523,11 @@ type Share struct {
 	// field onto the legacy Share.block_diff wire field, which the real
 	// legacy nodejs-pool-sxmr backend DOES expect to be genuine network
 	// difficulty (confirmed via live tcpdump capture, 2026-09-23).
-	NetworkDiff   int64 `protobuf:"varint,17,opt,name=network_diff,json=networkDiff,proto3" json:"network_diff,omitempty"`
+	NetworkDiff int64 `protobuf:"varint,17,opt,name=network_diff,json=networkDiff,proto3" json:"network_diff,omitempty"`
+	// On an RXM share that found a Tari block, this is the hash of the
+	// matching TARI Block report. Other shares leave it empty. Multiple
+	// finds can share the same Monero work height.
+	TariBlockHash string `protobuf:"bytes,18,opt,name=tari_block_hash,json=tariBlockHash,proto3" json:"tari_block_hash,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -688,6 +692,13 @@ func (x *Share) GetNetworkDiff() int64 {
 		return x.NetworkDiff
 	}
 	return 0
+}
+
+func (x *Share) GetTariBlockHash() string {
+	if x != nil {
+		return x.TariBlockHash
+	}
+	return ""
 }
 
 type isShare_RawProof interface {
@@ -898,7 +909,7 @@ const file_internal_proto_share_proto_rawDesc = "" +
 	"\n" +
 	"SHA3XProof\x12\x16\n" +
 	"\x06header\x18\x01 \x01(\fR\x06header\x12\x14\n" +
-	"\x05nonce\x18\x02 \x01(\x04R\x05nonce\"\xb1\x05\n" +
+	"\x05nonce\x18\x02 \x01(\x04R\x05nonce\"\xd9\x05\n" +
 	"\x05Share\x12!\n" +
 	"\x04algo\x18\x01 \x01(\x0e2\r.pool.v1.AlgoR\x04algo\x12*\n" +
 	"\anetwork\x18\x02 \x01(\x0e2\x10.pool.v1.NetworkR\anetwork\x12\x16\n" +
@@ -923,7 +934,8 @@ const file_internal_proto_share_proto_rawDesc = "" +
 	"\vsha3x_proof\x18\x0f \x01(\v2\x13.pool.v1.SHA3XProofH\x00R\n" +
 	"sha3xProof\x12#\n" +
 	"\rtrusted_share\x18\x10 \x01(\bR\ftrustedShare\x12!\n" +
-	"\fnetwork_diff\x18\x11 \x01(\x03R\vnetworkDiffB\v\n" +
+	"\fnetwork_diff\x18\x11 \x01(\x03R\vnetworkDiff\x12&\n" +
+	"\x0ftari_block_hash\x18\x12 \x01(\tR\rtariBlockHashB\v\n" +
 	"\traw_proofB\r\n" +
 	"\v_payment_id\"\xbc\x03\n" +
 	"\x05Block\x12!\n" +

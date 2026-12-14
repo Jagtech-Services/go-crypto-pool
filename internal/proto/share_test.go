@@ -1,10 +1,35 @@
 package poolpb
 
 import (
+	"bytes"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
 )
+
+func TestShareTariBlockHashWireCompatibility(t *testing.T) {
+	// RXM, found_block=true, network_diff=42 as emitted before field 18.
+	legacy := []byte{0x08, 0x04, 0x28, 0x01, 0x88, 0x01, 0x2a}
+	share := &Share{Algo: Algo_ALGO_RXM, FoundBlock: true, NetworkDiff: 42}
+	wire, err := proto.Marshal(share)
+	if err != nil || !bytes.Equal(wire, legacy) {
+		t.Fatalf("share without Tari hash encoded as %x, want %x, err=%v", wire, legacy, err)
+	}
+	if err := proto.Unmarshal(legacy, share); err != nil || share.GetTariBlockHash() != "" {
+		t.Fatalf("legacy share decoded with Tari hash %q, err=%v", share.GetTariBlockHash(), err)
+	}
+	share.TariBlockHash = "ab12"
+	wire, err = proto.Marshal(share)
+	// A length-delimited string at tag 18 is the only additional field.
+	want := append(legacy, 0x92, 0x01, 0x04, 'a', 'b', '1', '2')
+	if err != nil || !bytes.Equal(wire, want) {
+		t.Fatalf("Tari finder encoded as %x, want %x, err=%v", wire, want, err)
+	}
+	var decoded Share
+	if err := proto.Unmarshal(wire, &decoded); err != nil || !proto.Equal(&decoded, share) {
+		t.Fatalf("decoded finder = %v, err=%v", &decoded, err)
+	}
+}
 
 // TestShareRoundTrip verifies marshal/unmarshal for Share with the
 // RandomX raw_proof oneof variant populated (covers RXT/RXM proof
