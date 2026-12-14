@@ -69,9 +69,9 @@ type VerifyResult struct {
 	// PPLNS must wait for a verified target. SOLO does not use it.
 	TargetDifficulty int64
 
-	// CanonicalOutputs contains 32-byte output commitments from a matching
-	// canonical merge-mined Tari block. Callers must separately confirm
-	// wallet ownership and coinbase status before crediting any output.
+	// CanonicalOutputs contains only 32-byte coinbase commitments from a
+	// matching canonical merge-mined Tari block. The wallet must also
+	// confirm receipt before the pool can credit any output.
 	CanonicalOutputs [][]byte
 
 	// Reward comes from the current block header lookup. For Tari it

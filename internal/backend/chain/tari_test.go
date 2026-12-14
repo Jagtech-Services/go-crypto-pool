@@ -191,14 +191,8 @@ func TestTariVerifier_NegativeHeight(t *testing.T) {
 	}
 }
 
-// blockingTariRPC is a tariNodeRPC whose GetHeaderByHash blocks until
-// release is closed, IGNORING the ctx it's given -- simulating a
-// hung base node/underlying transport that (for whatever reason)
-// doesn't honor ctx cancellation as promptly as expected, exercising
-// callWithContext's belt-and-braces caller-side race (see that
-// function's and Verify's own doc comments for why this defensive
-// layer is kept even though the real go-tari-grpc-lib/v3 nodeGRPC
-// package DOES accept and honor ctx as of v3.3.0).
+// blockingTariRPC exercises the caller-side deadline independently
+// of whether a particular adapter honors its context.
 type blockingTariRPC struct {
 	fakeTariRPC
 	release chan struct{}
@@ -214,13 +208,7 @@ func (f *blockingTariRPC) GetBlockByHeight(_ context.Context, heights []uint64) 
 	return nil, errors.New("blockingTariRPC: released after the test observed the timeout")
 }
 
-// TestTariVerifier_CtxCancellationBoundsCallerWait is the regression
-// test for PROD_HARDENING_REVIEW.md finding #20's TariVerifier.Verify
-// item: a canceled/timed-out ctx must unblock Verify's CALLER
-// promptly, even if the underlying RPC call it raced against ignores
-// that same ctx and keeps running in the background (see
-// callWithContext's own doc comment for why this defensive race is
-// kept even now that the real nodeGRPC package itself accepts ctx).
+// A stalled adapter must not hold up the rest of the unlocker pass.
 func TestTariVerifier_CtxCancellationBoundsCallerWait(t *testing.T) {
 	rpc := &blockingTariRPC{release: make(chan struct{})}
 	defer close(rpc.release) // let the leaked goroutine finish so the test doesn't leave anything running after it returns
@@ -297,6 +285,75 @@ func auxiliaryRPC() *fakeTariRPC {
 	}
 }
 
+func TestTariNativeLegProof(t *testing.T) {
+	for _, tc := range []struct {
+		algo string
+		pow  tari_generated.PowAlgo_PowAlgos
+	}{
+		{"RXT", tari_generated.PowAlgo_POW_ALGOS_RANDOMXT},
+		{"C29", tari_generated.PowAlgo_POW_ALGOS_CUCKAROO},
+		{"SHA3X", tari_generated.PowAlgo_POW_ALGOS_SHA3X},
+	} {
+		t.Run(tc.algo, func(t *testing.T) {
+			rpc := auxiliaryRPC()
+			node := newTariVerifierWithRPC(rpc)
+			leg, err := node.NativeLeg(tc.algo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			submitted, canonical := rpc.header.Header, rpc.blocksByHt[900][0].Header
+			valid := &tari_generated.ProofOfWork{PowAlgo: uint64(tc.pow)}
+			submitted.Pow, canonical.Pow = valid, valid
+			got, err := leg.Verify(t.Context(), auxHash, 900)
+			if err != nil || !got.Found || got.Orphaned || got.ChainHeight != 900 || got.Reward != 987654 ||
+				got.Confirmations != 23 || got.TargetDifficulty != 0 || rpc.diffHeight != 0 {
+				t.Fatalf("native proof: %+v, err=%v, difficulty query=%d", got, err, rpc.diffHeight)
+			}
+			if _, err := leg.Verify(t.Context(), auxHash, 899); err == nil {
+				t.Fatal("accepted a different submitted height")
+			}
+			if got, err := node.MergeMinedLeg().Verify(t.Context(), auxHash, 900); err == nil || got.Found {
+				t.Fatalf("auxiliary verifier accepted native proof: %+v, err=%v", got, err)
+			}
+			for _, proof := range []*tari_generated.ProofOfWork{
+				nil,
+				{PowAlgo: uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXM)},
+				{PowAlgo: uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXT)},
+				{PowAlgo: uint64(tari_generated.PowAlgo_POW_ALGOS_CUCKAROO)},
+				{PowAlgo: uint64(tari_generated.PowAlgo_POW_ALGOS_SHA3X)},
+				{PowAlgo: 1<<32 + uint64(tc.pow)}, // truncating to the enum's int32 would match
+			} {
+				if proof.GetPowAlgo() == uint64(tc.pow) {
+					continue
+				}
+				for _, h := range []*tari_generated.BlockHeader{submitted, canonical} {
+					h.Pow = proof
+					got, err := leg.Verify(t.Context(), auxHash, 900)
+					if err == nil || got.Found || got.Reward != 0 {
+						t.Fatalf("accepted submitted=%v canonical=%v: %+v, err=%v", submitted.Pow, canonical.Pow, got, err)
+					}
+					h.Pow = valid
+				}
+			}
+			// A different block can win the height using a different algorithm.
+			canonical.Hash[0] ^= 1
+			canonical.Pow = &tari_generated.ProofOfWork{PowAlgo: randomXM}
+			if got, err := leg.Verify(t.Context(), auxHash, 900); err != nil || !got.Found || !got.Orphaned || got.Reward != 0 {
+				t.Fatalf("competing block: %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestTariNativeLegRequiresKnownAlgorithm(t *testing.T) {
+	node := newTariVerifierWithRPC(auxiliaryRPC())
+	for _, algo := range []string{"", "RXM", "TARI", "unknown"} {
+		if leg, err := node.NativeLeg(algo); err == nil || leg != nil {
+			t.Errorf("unexpected native verifier for %q: %v, err=%v", algo, leg, err)
+		}
+	}
+}
+
 func TestMergeMinedLegResolvesTariHeightIndependently(t *testing.T) {
 	for _, rxmHeight := range []int64{80, 900, 89000} {
 		rpc := auxiliaryRPC()
@@ -315,9 +372,8 @@ func TestMergeMinedLegResolvesTariHeightIndependently(t *testing.T) {
 		if _, err := native.Verify(t.Context(), auxHash, 899); err == nil {
 			t.Fatal("native verifier accepted a different Tari height")
 		}
-		if got, err := native.Verify(t.Context(), auxHash, 900); err != nil || got.ChainHeight != 900 ||
-			got.TargetDifficulty != 0 || rpc.diffHeight != 0 {
-			t.Fatalf("unexpected native result %+v, diff query height %d, err=%v", got, rpc.diffHeight, err)
+		if got, err := native.Verify(t.Context(), auxHash, 900); err == nil || got.Found || rpc.diffHeight != 0 {
+			t.Fatalf("native verifier accepted RandomXM at its true height: %+v, diff query height %d, err=%v", got, rpc.diffHeight, err)
 		}
 	}
 }
@@ -326,8 +382,12 @@ func TestMergeMinedLegCanonicalOutputs(t *testing.T) {
 	rpc := auxiliaryRPC()
 	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
 	block := rpc.blocksByHt[900][0]
+	coinbase := &tari_generated.OutputFeatures{OutputType: uint32(tari_generated.OutputType_COINBASE)}
+	standard := &tari_generated.OutputFeatures{OutputType: uint32(tari_generated.OutputType_STANDARD)}
 	block.Body = &tari_generated.AggregateBody{Outputs: []*tari_generated.TransactionOutput{
-		nil, {}, {Commitment: first}, {Commitment: first[:31]}, {Commitment: make([]byte, 33)}, {Commitment: second},
+		nil, {}, {Commitment: first}, {Features: standard, Commitment: second},
+		{Features: coinbase, Commitment: first}, {Features: coinbase, Commitment: first[:31]},
+		{Features: coinbase, Commitment: make([]byte, 33)}, {Features: coinbase, Commitment: second},
 	}}
 	native := newTariVerifierWithRPC(rpc)
 	aux := native.MergeMinedLeg()
@@ -339,11 +399,6 @@ func TestMergeMinedLegCanonicalOutputs(t *testing.T) {
 	if got.CanonicalOutputs[0][0] != 1 {
 		t.Fatal("result retained mutable RPC output")
 	}
-	got, err = native.Verify(t.Context(), auxHash, 900)
-	if err != nil || len(got.CanonicalOutputs) != 0 {
-		t.Fatalf("native block returned merge-mining commitments: %+v, err=%v", got, err)
-	}
-
 	// The winner at the same Tari height can use a different algorithm.
 	block.Header.Hash = bytes.Repeat([]byte{4}, 32)
 	block.Header.Pow.PowAlgo = uint64(tari_generated.PowAlgo_POW_ALGOS_SHA3X)
@@ -351,6 +406,16 @@ func TestMergeMinedLegCanonicalOutputs(t *testing.T) {
 	if err != nil || !got.Found || !got.Orphaned || got.ChainHeight != 900 || got.CanonicalHash != hex.EncodeToString(block.Header.Hash) ||
 		got.Reward != 0 || got.TargetDifficulty != 0 || len(got.CanonicalOutputs) != 0 {
 		t.Fatalf("unexpected orphan evidence %+v, err=%v", got, err)
+	}
+
+	rpc.header.Header = block.Header
+	sha3x, err := native.NativeLeg("SHA3X")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = sha3x.Verify(t.Context(), hex.EncodeToString(block.Header.Hash), 900)
+	if err != nil || !got.Found || got.Orphaned || len(got.CanonicalOutputs) != 0 {
+		t.Fatalf("unexpected native result: %+v, err=%v", got, err)
 	}
 }
 
@@ -442,8 +507,8 @@ func TestMergeMinedLegUnavailableTargetStillVerifiesBlock(t *testing.T) {
 	}
 }
 
-// The pinned nodeGRPC.GetNetworkDiff uses context.Background. Even when
-// the optional lookup blocks, caller cancellation must abort verification.
+// Caller cancellation must abort verification even if an injected
+// difficulty adapter fails to honor cancellation.
 type blockingDifficultyRPC struct {
 	*fakeTariRPC
 	started, release chan struct{}

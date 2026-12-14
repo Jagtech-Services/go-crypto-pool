@@ -7,14 +7,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
-	"github.com/Jagtech-Services/go-tari-lib/v3/nodeGRPC"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// tariNodeRPC keeps the nodeGRPC dependency behind a small test seam.
+// tariNodeRPC isolates the generated streaming API from block verification.
 type tariNodeRPC interface {
 	GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error)
 	GetHeaderByHash(ctx context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error)
@@ -22,47 +22,43 @@ type tariNodeRPC interface {
 	GetNetworkDiff(ctx context.Context, height uint64) (*tari_generated.NetworkDifficultyResponse, error)
 }
 
-// Only GetTipInfo accepts a context in this subset of go-tari-lib/v3
-// v3.2.0. Verify bounds the caller's wait for the other RPCs using
-// callWithContext.
-type tariNodeRPCAdapter struct{}
-
-func (tariNodeRPCAdapter) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
-	return nodeGRPC.GetTipInfoCtx(ctx)
-}
-
-func (tariNodeRPCAdapter) GetHeaderByHash(ctx context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error) {
-	return nodeGRPC.GetHeaderByHash(hash)
-}
-
-func (tariNodeRPCAdapter) GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tari_generated.Block, error) {
-	return nodeGRPC.GetBlockByHeight(heights)
-}
-
-func (tariNodeRPCAdapter) GetNetworkDiff(ctx context.Context, height uint64) (*tari_generated.NetworkDifficultyResponse, error) {
-	return nodeGRPC.GetNetworkDiff(height)
-}
+// One deadline covers the complete lookup, including both streaming
+// responses. An earlier caller deadline or cancellation wins.
+const tariVerificationTimeout = 10 * time.Second
 
 // TariVerifier checks native Tari blocks and the auxiliary Tari leg of RXM.
 type TariVerifier struct {
 	rpc        tariNodeRPC
 	mergeMined bool
+	nativePow  *tari_generated.PowAlgo_PowAlgos
 }
 
-// NewTariVerifier initializes the process-wide nodeGRPC connection.
-// Use MergeMinedLeg on this instance to share it with the RXM verifier.
-func NewTariVerifier(address string) (*TariVerifier, error) {
-	if err := nodeGRPC.InitNodeGRPC(address); err != nil {
-		return nil, fmt.Errorf("chain: tari: NewTariVerifier: dialing %s: %w", address, err)
-	}
-	return &TariVerifier{rpc: tariNodeRPCAdapter{}}, nil
+// NewTariVerifier uses the caller's base node client. The caller owns
+// the connection shared by NativeLeg and MergeMinedLeg. Use NativeLeg
+// for payouts so both headers must prove the configured algorithm.
+func NewTariVerifier(client tari_generated.BaseNodeClient) *TariVerifier {
+	return &TariVerifier{rpc: tariNodeRPCAdapter{client: client}}
 }
 
-// newTariVerifierWithRPC is the test seam: constructs a TariVerifier
-// against an injected fake tariNodeRPC instead of the real
-// process-wide nodeGRPC singleton.
 func newTariVerifierWithRPC(rpc tariNodeRPC) *TariVerifier {
 	return &TariVerifier{rpc: rpc}
+}
+
+// NativeLeg binds a native block to the algorithm that earned its reward.
+// A Tari hash and height alone do not distinguish native from RXM work.
+func (v *TariVerifier) NativeLeg(algo string) (ChainVerifier, error) {
+	var pow tari_generated.PowAlgo_PowAlgos
+	switch algo {
+	case "RXT":
+		pow = tari_generated.PowAlgo_POW_ALGOS_RANDOMXT
+	case "C29":
+		pow = tari_generated.PowAlgo_POW_ALGOS_CUCKAROO
+	case "SHA3X":
+		pow = tari_generated.PowAlgo_POW_ALGOS_SHA3X
+	default:
+		return nil, fmt.Errorf("chain: tari: unsupported native algorithm %q", algo)
+	}
+	return &TariVerifier{rpc: v.rpc, nativePow: &pow}, nil
 }
 
 // MergeMinedLeg shares the base node connection with the native verifier
@@ -76,6 +72,16 @@ const randomXM = uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXM)
 func hasRandomXM(header *tari_generated.BlockHeader) bool {
 	// RandomXM is enum value zero, also the default for an absent message.
 	return header.GetPow() != nil && header.GetPow().GetPowAlgo() == randomXM
+}
+
+func (v *TariVerifier) matchesNativeProof(header *tari_generated.BlockHeader) bool {
+	if v.nativePow == nil {
+		// Unpinned legacy callers tolerate omitted proofs, but a present
+		// RandomXM proof always belongs to the auxiliary leg.
+		return !hasRandomXM(header)
+	}
+	pow := header.GetPow()
+	return pow != nil && pow.GetPowAlgo() == uint64(*v.nativePow)
 }
 
 // adjustedTarget accepts only the historical target the block had to
@@ -105,6 +111,8 @@ func (v *TariVerifier) adjustedTarget(ctx context.Context, height uint64) (int64
 // submissions must match the submitted Tari height. For a merge-mined
 // submission the leaf only knows the RXM job height and Tari hash.
 func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64) (VerifyResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, tariVerificationTimeout)
+	defer cancel()
 	if v.mergeMined && (height <= 0 || len(hashHex) != 64) {
 		return VerifyResult{}, fmt.Errorf("chain: tari: merge-mined blocks need a positive RXM height and a 32-byte hash")
 	}
@@ -152,7 +160,6 @@ func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64)
 	chainHeight := submitted.GetHeight()
 	var target int64
 	if v.mergeMined {
-		// GetNetworkDiff(0) requests the current tip.
 		if chainHeight == 0 || chainHeight > math.MaxInt64 || !hasRandomXM(submitted) {
 			return VerifyResult{}, fmt.Errorf("chain: tari: invalid RandomXM header for %s at height %d", hashHex, chainHeight)
 		}
@@ -165,6 +172,8 @@ func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64)
 	} else if chainHeight != uint64(height) {
 		return VerifyResult{}, fmt.Errorf("chain: tari: GetHeaderByHash(%s) returned a header at height %d, but the block was submitted as height %d — refusing to guess which is right",
 			hashHex, chainHeight, height)
+	} else if !v.matchesNativeProof(submitted) {
+		return VerifyResult{}, fmt.Errorf("chain: tari: missing or incorrect native proof for %s at height %d", hashHex, chainHeight)
 	}
 
 	canonicalBlocks, err := callWithContext(ctx, func() ([]*tari_generated.Block, error) {
@@ -203,20 +212,24 @@ func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64)
 		}
 		result.TargetDifficulty = target
 		for _, output := range block.GetBody().GetOutputs() {
+			if output.GetFeatures().GetOutputType() != uint32(tari_generated.OutputType_COINBASE) {
+				continue
+			}
 			if commitment := output.GetCommitment(); len(commitment) == 32 {
 				result.CanonicalOutputs = append(result.CanonicalOutputs, bytes.Clone(commitment))
 			}
 		}
+	} else if !v.matchesNativeProof(header) {
+		return VerifyResult{}, fmt.Errorf("chain: tari: missing or incorrect canonical native proof at height %d", chainHeight)
 	}
 	result.Confirmations = int64(headerResp.GetConfirmations())
 	result.Reward = int64(headerResp.GetReward())
 	return result, nil
 }
 
-// callWithContext bounds the wait for SDK methods without a context
-// parameter. Cancellation unblocks the caller, but the underlying RPC
-// keeps running until it returns. The buffered channel lets it exit
-// even if the caller has already returned.
+// callWithContext also bounds the caller's wait if an adapter fails to
+// honor cancellation. Every production RPC receives the same context
+// so the transport itself can release stalled reads.
 func callWithContext[T any](ctx context.Context, fn func() (T, error)) (T, error) {
 	if err := ctx.Err(); err != nil {
 		var zero T
@@ -236,6 +249,10 @@ func callWithContext[T any](ctx context.Context, fn func() (T, error)) (T, error
 		var zero T
 		return zero, ctx.Err()
 	case r := <-ch:
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
 		return r.val, r.err
 	}
 }
