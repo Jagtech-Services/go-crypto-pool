@@ -38,11 +38,11 @@
 //
 //   - POST /user/forcePayment (NOT JWT-gated -- public, keyed by
 //     username/address)
-//     Body: {"username": "<address>[.<payment_id>]", "algo":
-//     "...", "network": "..."}. Flags the matching `balance` row's
-//     new force_payout column (see db.Repository.SetForcePayout's
-//     doc comment for why this replaces legacy's Redis
-//     `earlyPayout` queue push -- there is no Redis in this stack).
+//     Body: {"username": "<address>[.<payment_id>]", "algo": "RXM",
+//     "network": "MAINNET", "currency": "XMR"}. Flags one balance
+//     for early payout. RXM requires an explicit XMR or XTM currency,
+//     including when the algorithm defaults to RXM. Single-currency
+//     algorithms default to their native currency.
 //
 //   - POST /user/updateThreshold (NOT JWT-gated)
 //     Body: {"username": "...", "threshold": <number>}. Updates the
@@ -105,6 +105,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/metrics"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
@@ -175,7 +176,7 @@ type Repository interface {
 	// username matches no row, so Handler can translate that into
 	// the endpoint's legacy-parity 400 response.
 	UpdateUserThreshold(ctx context.Context, username string, threshold int64) error
-	SetForcePayout(ctx context.Context, algo, network, paymentAddress string, paymentID *string) error
+	SetForcePayout(ctx context.Context, algo, network, currency, paymentAddress string, paymentID *string) error
 }
 
 // Config configures a Handler.
@@ -203,9 +204,8 @@ type Config struct {
 	// audit, POST /authenticate and POST /user/forcePayment were
 	// previously entirely metric-invisible -- /authenticate
 	// attempt/failure counts are the standard credential-stuffing/
-	// brute-force signal, and every force-payout write moves real
-	// money ahead of a miner's normal payout schedule, so it is
-	// worth its own always-on counter regardless of outcome.
+	// brute-force signal, and the force-payout counter records
+	// writes that can change payout eligibility.
 	Metrics *metrics.Metrics
 }
 
@@ -279,9 +279,9 @@ func (h *Handler) observeAuthAttempt(result string) {
 // force_payout_writes_total for one POST /user/forcePayment attempt,
 // a no-op if no Metrics is configured. result is one of
 // metrics.ForcePayoutResultSuccess/Failure. Per the audit
-// (PROD_HARDENING_REVIEW.md finding #19), every force-payout write
-// moves real money ahead of a miner's normal payout schedule and is
-// worth its own always-on counter regardless of outcome.
+// (PROD_HARDENING_REVIEW.md finding #19), track each request for
+// early payment. A successful write flags a balance. The wallet
+// loop handles any actual transfer separately.
 func (h *Handler) observeForcePayoutWrite(algo, network, result string) {
 	if h.cfg.Metrics == nil {
 		return
@@ -632,9 +632,26 @@ func (h *Handler) handleChangePayoutThreshold(w http.ResponseWriter, r *http.Req
 // forcePaymentRequest is the JSON body POST /user/forcePayment
 // expects. Algo/Network are optional -- see handleForcePayment.
 type forcePaymentRequest struct {
-	Username string `json:"username"`
-	Algo     string `json:"algo"`
-	Network  string `json:"network"`
+	Username string         `json:"username"`
+	Algo     string         `json:"algo"`
+	Network  string         `json:"network"`
+	Currency payoutCurrency `json:"currency"`
+}
+
+// Only an omitted currency can take a default. Reject ambiguous requests
+// before the JSON decoder can silently replace one ticker with another.
+type payoutCurrency string
+
+func (c *payoutCurrency) UnmarshalJSON(data []byte) error {
+	var ticker string
+	if err := json.Unmarshal(data, &ticker); err != nil {
+		return err
+	}
+	if *c != "" || strings.TrimSpace(ticker) == "" {
+		return errors.New("specify exactly one non-empty currency")
+	}
+	*c = payoutCurrency(ticker)
+	return nil
 }
 
 // defaultForcePaymentAlgo mirrors legacy's own default (see
@@ -645,43 +662,56 @@ const defaultForcePaymentAlgo = "RXM"
 
 func (h *Handler) handleForcePayment(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	reject := func(msg string) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": msg})
+	}
 	var req forcePaymentRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": "malformed JSON body"})
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+		reject("malformed JSON body")
 		return
 	}
-	if req.Username == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": "username is required"})
+	if len(req.Username) > maxMinerStringLen || len(req.Algo) > maxMinerStringLen || len(req.Network) > maxMinerStringLen || len(req.Currency) > maxMinerStringLen {
+		reject("field exceeds maximum length")
 		return
 	}
-	if len(req.Username) > maxMinerStringLen || len(req.Algo) > maxMinerStringLen || len(req.Network) > maxMinerStringLen {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": "field exceeds maximum length"})
-		return
-	}
-
 	address, paymentID := splitUsername(req.Username)
+	if strings.TrimSpace(address) == "" {
+		reject("username is required")
+		return
+	}
 
-	algo := req.Algo
+	algo := strings.ToUpper(strings.TrimSpace(req.Algo))
 	if algo == "" {
 		algo = defaultForcePaymentAlgo
 	}
+	ticker, err := currency.ForRequest(algo, strings.TrimSpace(string(req.Currency)))
+	if err != nil {
+		reject(err.Error())
+		return
+	}
 
-	network := req.Network
+	network := strings.ToUpper(strings.TrimSpace(req.Network))
 	if network == "" {
 		network = networkDBString(h.cfg.Network)
 	}
 	if network == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": "network is required (this backend has no default configured network)"})
+		reject("network is required (this backend has no default configured network)")
+		return
+	}
+	if network != "MAINNET" && network != "TESTNET" {
+		reject("network must be MAINNET or TESTNET")
 		return
 	}
 
-	if err := h.repo.SetForcePayout(r.Context(), algo, network, address, paymentID); err != nil {
+	if err := h.repo.SetForcePayout(r.Context(), algo, network, ticker, address, paymentID); err != nil {
 		h.observeForcePayoutWrite(algo, network, metrics.ForcePayoutResultFailure)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "msg": "Error in pushing update, username not found"})
+		reject("Error in pushing update, username not found")
 		return
 	}
 	h.observeForcePayoutWrite(algo, network, metrics.ForcePayoutResultSuccess)
-	writeJSON(w, http.StatusOK, map[string]string{"msg": "Payout scheduled"})
+	writeJSON(w, http.StatusOK, map[string]string{"msg": "Balance flagged for early payout", "currency": ticker})
 }
 
 // updateThresholdRequest.Threshold is float64 for the same reason as

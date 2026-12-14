@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/networkapi"
 )
 
@@ -97,6 +98,26 @@ func TestHandleConfig(t *testing.T) {
 	}
 	if resp.ManualWallet != "" || resp.ManualPaymentID != "" {
 		t.Errorf("expected placeholder string fields to be empty, got %+v", resp)
+	}
+}
+
+func TestConfigCurrencyAmounts(t *testing.T) {
+	cfg := Config{MinWalletPayoutAtomic: 10, PayoutsByCurrency: map[string]currency.PayoutAmounts{
+		"XMR": {Minimum: 10, ForceFee: 0},
+		"XTM": {Minimum: 55, ForceFee: 3},
+	}}
+	h := NewHandler(&fakeMotdRepo{}, &fakePoolPortsSource{}, cfg)
+	rr := doGet(t, h.Mux(), "/config")
+	var resp struct {
+		Minimum int64                       `json:"min_wallet_payout"`
+		Amounts map[string]map[string]int64 `json:"payouts_by_currency"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Minimum != 10 || resp.Amounts["XMR"]["min_wallet_payout"] != 10 ||
+		resp.Amounts["XTM"]["min_wallet_payout"] != 55 || resp.Amounts["XTM"]["force_payout_fee_atomic"] != 3 {
+		t.Fatalf("unexpected payout settings: %s", rr.Body.String())
 	}
 }
 

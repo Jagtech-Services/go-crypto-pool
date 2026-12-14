@@ -148,21 +148,29 @@ func (f *fakeBlocksRepo) ListBlocks(_ context.Context, algo, network, poolType s
 }
 
 type fakePayoutsRepo struct {
-	rows  []PayoutRecord
-	total int64
-	err   error
+	rows []PayoutRecord
+	err  error
 
-	gotAlgo, gotNetwork string
-	gotAddr             *string
-	gotLimit, gotOffset int
+	gotAlgo, gotNetwork, gotCurrency string
+	gotAddr, gotPaymentID            *string
+	gotLimit, gotOffset              int
 }
 
-func (f *fakePayoutsRepo) ListPayouts(_ context.Context, algo, network string, paymentAddress *string, limit, offset int) ([]PayoutRecord, int64, error) {
+func (f *fakePayoutsRepo) ListPayouts(_ context.Context, algo, network, currency string, paymentAddress, paymentID *string, limit, offset int) ([]PayoutRecord, int64, error) {
 	if f.err != nil {
 		return nil, 0, f.err
 	}
-	f.gotAlgo, f.gotNetwork, f.gotAddr, f.gotLimit, f.gotOffset = algo, network, paymentAddress, limit, offset
-	return f.rows, f.total, nil
+	f.gotAlgo, f.gotNetwork, f.gotCurrency = algo, network, currency
+	f.gotAddr, f.gotPaymentID = paymentAddress, paymentID
+	f.gotLimit, f.gotOffset = limit, offset
+	var rows []PayoutRecord
+	for _, row := range f.rows {
+		if row.Currency == currency {
+			rows = append(rows, row)
+		}
+	}
+	n := len(rows)
+	return rows[min(offset, n):min(offset+limit, n)], int64(n), nil
 }
 
 type fakeIdentsRepo struct {
@@ -298,7 +306,7 @@ func TestHandlePoolStats_LastPayment(t *testing.T) {
 	fee := int64(10)
 	txHash := "abc123"
 	completedAt := time.Unix(5000, 0)
-	d.payouts.rows = []PayoutRecord{{ID: 7, Status: "SENT", BalanceIDs: []int64{1, 2}, Amount: 900, Fee: &fee, TxHash: &txHash, CompletedAt: &completedAt}}
+	d.payouts.rows = []PayoutRecord{{ID: 7, Currency: "XMR", Status: "SENT", BalanceIDs: []int64{1, 2}, Amount: 900, Fee: &fee, TxHash: &txHash, CompletedAt: &completedAt}}
 
 	rr := doGet(t, h.Mux(), "/pool/stats")
 	if rr.Code != http.StatusOK {
@@ -523,7 +531,7 @@ func TestHandlePoolPayments_Shape(t *testing.T) {
 	fee := int64(5)
 	hash := "deadbeef"
 	completedAt := time.Unix(1000, 0)
-	d.payouts.rows = []PayoutRecord{{ID: 1, BalanceIDs: []int64{10, 11, 12}, Amount: 900, Fee: &fee, TxHash: &hash, CompletedAt: &completedAt}}
+	d.payouts.rows = []PayoutRecord{{ID: 1, Currency: "XMR", BalanceIDs: []int64{10, 11, 12}, Amount: 900, Fee: &fee, TxHash: &hash, CompletedAt: &completedAt}}
 
 	rr := doGet(t, h.Mux(), "/pool/payments")
 	if rr.Code != http.StatusOK {
@@ -543,7 +551,7 @@ func TestHandlePoolPayments_Shape(t *testing.T) {
 	if r.Payees != 3 {
 		t.Errorf("payees = %d, want 3 (len(balance_ids))", r.Payees)
 	}
-	if r.Fee != 5 || r.Value != 900 || r.TS != 1000 || r.Hash != "deadbeef" {
+	if r.Currency != "XMR" || r.Fee != 5 || r.Value != 900 || r.TS != 1000 || r.Hash != "deadbeef" {
 		t.Errorf("unexpected row: %+v", r)
 	}
 }
@@ -556,6 +564,9 @@ func TestHandleMinerPayments_ScopesByAddress(t *testing.T) {
 	}
 	if d.payouts.gotAddr == nil || *d.payouts.gotAddr != "my-addr" {
 		t.Errorf("gotAddr = %v, want my-addr (payment id split off)", d.payouts.gotAddr)
+	}
+	if d.payouts.gotPaymentID == nil || *d.payouts.gotPaymentID != "paymentid123" {
+		t.Errorf("gotPaymentID = %v, want paymentid123", d.payouts.gotPaymentID)
 	}
 }
 
@@ -607,11 +618,11 @@ func TestHandleMinerStats_Bare(t *testing.T) {
 	h, d := newTestHandler(Config{})
 	d.stats.shareStats = statsapi.ShareStatsRecord{SharesSum: 4294967296, ShareCount: 10}
 	d.stats.balances = []statsapi.BalanceRecord{
-		{PaymentAddress: "addr-1", PendingBalance: 50, PaidBalance: 200},
+		{PaymentAddress: "addr-1", Currency: "XMR", PendingBalance: 50, PaidBalance: 200},
 	}
 	lastShare := time.Unix(9999, 0)
 	d.idents.rows = []IdentifierRecord{{WorkerName: "rig1", LastShare: &lastShare}}
-	d.payouts.total = 3
+	d.payouts.rows = []PayoutRecord{{Currency: "XMR"}, {Currency: "XMR"}, {Currency: "XMR"}}
 
 	rr := doGet(t, h.Mux(), "/miner/addr-1/stats")
 	if rr.Code != http.StatusOK {

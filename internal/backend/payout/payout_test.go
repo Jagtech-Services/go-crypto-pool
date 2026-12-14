@@ -23,8 +23,9 @@ import (
 // internal/backend/db/blockpayout_integration_test.go.
 type fakeRepo struct {
 	// sharesByKey is keyed by "algo/poolType/height".
-	sharesByKey map[string][]ShareRow
-	soloByKey   map[string]ShareRow
+	sharesByKey     map[string][]ShareRow
+	soloByKey       map[string]ShareRow
+	currencyByBlock map[int64]string
 
 	// runs records every ApplyBlockPayout call, in order, including
 	// ones that were refused or no-op'd.
@@ -97,6 +98,7 @@ func (f *fakeRepo) ApplyBlockPayout(_ context.Context, run BlockPayoutRun) (Bloc
 	case "APPLIED":
 		out := f.applied[run.BlockID]
 		out.AlreadyApplied = true
+		out.Currency = ""
 		return out, nil
 	case "PENDING":
 		return BlockPayoutOutcome{}, errFakePending
@@ -105,7 +107,7 @@ func (f *fakeRepo) ApplyBlockPayout(_ context.Context, run BlockPayoutRun) (Bloc
 	if f.ledger[run.BlockID] == nil {
 		f.ledger[run.BlockID] = map[string]int64{}
 	}
-	var out BlockPayoutOutcome
+	out := BlockPayoutOutcome{Currency: f.currencyByBlock[run.BlockID]}
 	for _, c := range run.Credits {
 		k := c.PaymentAddress + "|" + derefPaymentID(c.PaymentID)
 		if _, already := f.ledger[run.BlockID][k]; already {
@@ -299,9 +301,12 @@ func TestRunForMaturedBlock_UnsupportedPoolTypeIsAnError(t *testing.T) {
 // observed by a successful cycle.
 func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	reward := int64(1000)
-	repo := &fakeRepo{sharesByKey: map[string][]ShareRow{
-		key("RXM", "PPS", 5): {{Shares: 10, PaymentAddress: "alice"}},
-	}}
+	repo := &fakeRepo{
+		sharesByKey: map[string][]ShareRow{
+			key("RXM", "PPS", 5): {{Shares: 10, PaymentAddress: "alice"}},
+		},
+		currencyByBlock: map[int64]string{5: "XMR", 7: "XTM"},
+	}
 	m := metrics.New("test")
 	cfg := testConfig()
 	cfg.Metrics = m
@@ -314,7 +319,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	if got := testutil.ToFloat64(m.PayoutCyclesTotal.WithLabelValues("RXM", "PPS", metrics.PayoutResultSuccess)); got != 1 {
 		t.Fatalf("PayoutCyclesTotal success = %v, want 1", got)
 	}
-	credited := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET"))
+	credited := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET", "XMR"))
 	if credited <= 0 {
 		t.Fatalf("PayoutAmountCreditedTotal = %v, want > 0", credited)
 	}
@@ -332,7 +337,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	if got := testutil.ToFloat64(m.PayoutCyclesTotal.WithLabelValues("RXM", "PPS", metrics.PayoutResultSuccess)); got != 1 {
 		t.Fatalf("PayoutCyclesTotal success = %v after a no-op re-run, want it still 1", got)
 	}
-	if got := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET")); got != credited {
+	if got := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET", "XMR")); got != credited {
 		t.Fatalf("PayoutAmountCreditedTotal = %v after a no-op re-run, want it unchanged at %v", got, credited)
 	}
 
@@ -343,6 +348,22 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(m.PayoutCyclesTotal.WithLabelValues("RXM", "PROP", metrics.PayoutResultError)); got != 1 {
 		t.Fatalf("PayoutCyclesTotal error = %v, want 1", got)
+	}
+
+	// The second leg shares RXM, network and height with the first.
+	// Its credit unit comes from the repository's recorded block.
+	secondary, err := c.RunForMaturedBlock(t.Context(), 7, "RXM", "TESTNET", "PPS", 5, 100, &reward)
+	if err != nil || secondary.Currency != "XTM" || secondary.TotalPaid <= 0 {
+		t.Fatalf("secondary payout = %+v, err = %v", secondary, err)
+	}
+	if got := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET", "XTM")); got != float64(secondary.TotalPaid) {
+		t.Fatalf("XTM credited = %v, want %d", got, secondary.TotalPaid)
+	}
+	if got := testutil.ToFloat64(m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET", "XMR")); got != credited {
+		t.Fatalf("XMR credited = %v, want unchanged at %v", got, credited)
+	}
+	if got := testutil.CollectAndCount(m.PayoutAmountCreditedTotal); got != 2 {
+		t.Fatalf("credited series = %d, want only the two committed currencies", got)
 	}
 }
 

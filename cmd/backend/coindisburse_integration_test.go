@@ -113,8 +113,14 @@ func TestCoinDisburseEngineRunOnceCreditsAndPaysOutARQCurrency(t *testing.T) {
 
 	cfg := config{
 		disburseMaxDestinationsPerBatch: 15,
-		disburseMinPayoutAtomic:         0,
+		disburseMinPayoutAtomic:         creditAmount + 1,
 		disbursePollInterval:            0, // RunOnce is called directly below, not RunLoop.
+	}
+	// The global minimum would suppress this transfer. Only ARQ's own
+	// minimum makes the credited row eligible.
+	t.Setenv("GCPOOL_ARQ_DISBURSE_MIN_PAYOUT_ATOMIC", "500000")
+	if err := cfg.loadPayoutAmounts(); err != nil {
+		t.Fatal(err)
 	}
 	m := metrics.New("test")
 

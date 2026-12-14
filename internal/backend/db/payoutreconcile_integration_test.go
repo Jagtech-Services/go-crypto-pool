@@ -153,7 +153,7 @@ func TestIntegrationPayableBalancesExcludesRowsUnderUnresolvedPayouts(t *testing
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "frozen-forced", nil, 10); err != nil {
 		t.Fatalf("CreditBalance(frozen-forced): %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "frozen-forced", nil); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "frozen-forced", nil); err != nil {
 		t.Fatalf("SetForcePayout(frozen-forced): %v", err)
 	}
 
@@ -384,7 +384,7 @@ func TestIntegrationResolvePayoutSentReplaysExactDebitWithoutRepaying(t *testing
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "alice", nil, 400); err != nil {
 		t.Fatalf("CreditBalance: %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "alice", nil); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "alice", nil); err != nil {
 		t.Fatalf("SetForcePayout: %v", err)
 	}
 	payable, err := repo.PayableBalances(ctx, "RXM", "TESTNET", "XMR", 100)

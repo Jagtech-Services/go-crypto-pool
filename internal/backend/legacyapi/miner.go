@@ -56,9 +56,10 @@ type minerStatRow struct {
 // only ever attached to the bare, non-worker-scoped request.
 type minerStatRowWithBalance struct {
 	minerStatRow
-	AmtPaid  int64 `json:"amtPaid"`
-	AmtDue   int64 `json:"amtDue"`
-	TxnCount int64 `json:"txnCount"`
+	Currency string `json:"currency"`
+	AmtPaid  int64  `json:"amtPaid"`
+	AmtDue   int64  `json:"amtDue"`
+	TxnCount int64  `json:"txnCount"`
 }
 
 // lastSeenUnix returns the most recent LastShare across rows, or 0 if
@@ -95,17 +96,14 @@ func buildMinerStatRow(lts, sharesSum, shareCount int64, identifer string) miner
 	}
 }
 
-// handleMinerStats implements GET /miner/:address/stats: the
-// whole-address aggregate (ShareStatsSince, summed across every
-// worker) plus the real amtPaid/amtDue (summed pending/paid balance
-// via statsapi.Repository.MinerBalances) and txnCount (the real
-// number of SENT payouts for this address, via the additive
-// PayoutsRepository.ListPayouts — capped at a generous limit rather
-// than a dedicated COUNT query, since ListPayouts already returns an
-// exact total alongside its page of rows).
+// handleMinerStats returns work across all workers. Balances and the
+// total number of sent transactions refer to a single payout currency.
 func (h *Handler) handleMinerStats(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	algo := resolveAlgo(q.Get("algo"))
+	q, algo, ticker, err := parsePayoutQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	network := h.resolveNetwork(q.Get("network"))
 	address, paymentID := splitLegacyAddress(r.PathValue("address"))
 
@@ -129,11 +127,14 @@ func (h *Handler) handleMinerStats(w http.ResponseWriter, r *http.Request) {
 	}
 	var amtPaid, amtDue int64
 	for _, b := range balances {
+		if b.Currency != ticker {
+			continue
+		}
 		amtPaid += b.PaidBalance
 		amtDue += b.PendingBalance
 	}
 
-	_, txnCount, err := h.payouts.ListPayouts(r.Context(), algo, network, &address, 1, 0)
+	_, txnCount, err := h.payouts.ListPayouts(r.Context(), algo, network, ticker, &address, paymentID, 1, 0)
 	if err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, "query failed")
 		return
@@ -141,6 +142,7 @@ func (h *Handler) handleMinerStats(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, minerStatRowWithBalance{
 		minerStatRow: buildMinerStatRow(lastSeenUnix(idents), shareStats.SharesSum, shareStats.ShareCount, ""),
+		Currency:     ticker,
 		AmtPaid:      amtPaid,
 		AmtDue:       amtDue,
 		TxnCount:     txnCount,

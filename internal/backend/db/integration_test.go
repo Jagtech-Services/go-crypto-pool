@@ -513,7 +513,7 @@ func TestIntegrationPayableBalancesForcePayoutOverride(t *testing.T) {
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "forced-below", nil, 40); err != nil {
 		t.Fatalf("CreditBalance(forced-below): %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "forced-below", nil); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "forced-below", nil); err != nil {
 		t.Fatalf("SetForcePayout(forced-below): %v", err)
 	}
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "not-forced-below", nil, 40); err != nil {
@@ -661,7 +661,7 @@ func TestIntegrationBalancePendingBalanceCannotGoNegative(t *testing.T) {
 // TestIntegrationPendingBalanceTotals is the direct repository-level
 // test for PendingBalanceTotals (PROD_HARDENING_REVIEW.md finding
 // #19's outstanding-pending_balance gauge source): it must sum
-// positive pending_balance rows grouped by (algo, network), and never
+// positive pending_balance rows by algo, network and currency, and never
 // return a zero/negative-only group at all.
 func TestIntegrationPendingBalanceTotals(t *testing.T) {
 	pool := testPool(t)
@@ -681,8 +681,10 @@ func TestIntegrationPendingBalanceTotals(t *testing.T) {
 	if err := repo.CreditBalance(ctx, "RXT", "MAINNET", "XTM", "addr-3", nil, 42); err != nil {
 		t.Fatalf("CreditBalance(addr-3): %v", err)
 	}
-	// A zero-balance row (e.g. fully paid out) must not contribute a
-	// spurious (algo, network) entry.
+	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XTM", "addr-1", nil, 75); err != nil {
+		t.Fatalf("CreditBalance(addr-1 XTM): %v", err)
+	}
+	// A zero-balance group must be absent from the totals.
 	if err := repo.CreditBalance(ctx, "C29", "MAINNET", "XTM", "addr-4", nil, 0); err != nil {
 		t.Fatalf("CreditBalance(addr-4, zero): %v", err)
 	}
@@ -691,21 +693,16 @@ func TestIntegrationPendingBalanceTotals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PendingBalanceTotals: %v", err)
 	}
-	byKey := map[string]int64{}
-	for _, tt := range totals {
-		byKey[tt.Algo+"/"+tt.Network] = tt.Total
+	want := map[string]int64{"RXM/TESTNET/XMR": 350, "RXM/TESTNET/XTM": 75, "RXT/MAINNET/XTM": 42}
+	for _, total := range totals {
+		key := total.Algo + "/" + total.Network + "/" + total.Currency
+		if amount, ok := want[key]; !ok || total.Total != amount {
+			t.Fatalf("unexpected pending total for %s: %d, remaining expected groups: %v", key, total.Total, want)
+		}
+		delete(want, key)
 	}
-	if byKey["RXM/TESTNET"] != 350 {
-		t.Errorf("RXM/TESTNET total = %d, want 350", byKey["RXM/TESTNET"])
-	}
-	if byKey["RXT/MAINNET"] != 42 {
-		t.Errorf("RXT/MAINNET total = %d, want 42", byKey["RXT/MAINNET"])
-	}
-	if _, ok := byKey["C29/MAINNET"]; ok {
-		t.Errorf("expected no C29/MAINNET entry for an all-zero-balance group, got %d", byKey["C29/MAINNET"])
-	}
-	if len(totals) != 2 {
-		t.Fatalf("PendingBalanceTotals: got %d groups, want exactly 2: %+v", len(totals), totals)
+	if len(want) != 0 {
+		t.Fatalf("missing pending totals: %v", want)
 	}
 }
 
@@ -730,7 +727,7 @@ func TestIntegrationCompletePayoutSentForcePayoutFeeLedgerAndReset(t *testing.T)
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "forced", nil, 40); err != nil {
 		t.Fatalf("CreditBalance(forced): %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "forced", nil); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "forced", nil); err != nil {
 		t.Fatalf("SetForcePayout(forced): %v", err)
 	}
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "normal", nil, 500); err != nil {

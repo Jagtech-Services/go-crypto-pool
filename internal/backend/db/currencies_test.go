@@ -68,3 +68,21 @@ func TestValidateCurrencyAcceptsEveryCoinProfileTicker(t *testing.T) {
 		t.Error("ValidateCurrency(\"BTC\") succeeded, want rejected (not a real currency this schema tracks)")
 	}
 }
+
+func TestPayoutsRequireCompatibleCurrencyBeforeDatabaseAccess(t *testing.T) {
+	repo := db.NewRepository(nil)
+	for _, tc := range []struct{ algo, ticker string }{
+		{"RXM", ""}, {"RXT", ""}, {"RXM", "BAD"}, {"RXM", "ARQ"},
+		{"RXT", "XMR"}, {"ARQ", "XTM"},
+	} {
+		t.Run(tc.algo+"/"+tc.ticker, func(t *testing.T) {
+			addr := "synthetic-miner"
+			if err := repo.SetForcePayout(t.Context(), tc.algo, "TESTNET", tc.ticker, addr, nil); err == nil {
+				t.Error("SetForcePayout accepted an invalid currency")
+			}
+			if _, _, err := repo.ListPayouts(t.Context(), tc.algo, "TESTNET", tc.ticker, nil, nil, 1, 0); err == nil {
+				t.Error("ListPayouts accepted an invalid currency")
+			}
+		})
+	}
+}

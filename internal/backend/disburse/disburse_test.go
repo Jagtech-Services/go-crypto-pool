@@ -6,7 +6,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/metrics"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/wallet"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // fakeRepo is an in-memory Repository test double, mirroring
@@ -325,6 +327,53 @@ func TestRunOnce_SendsBatchAndDebits(t *testing.T) {
 	}
 	if len(w.transferCall) != 1 || len(w.transferCall[0].Destinations) != 2 {
 		t.Fatalf("RunOnce: got %d Transfer calls, want exactly 1 with 2 destinations", len(w.transferCall))
+	}
+}
+
+func TestCheckTargetsUnresolvedGaugesByCurrency(t *testing.T) {
+	repo := &fakeRepo{}
+	repo.addUnresolved("RXM", "TESTNET", "XTM", UnresolvedPayout{ID: 1, Status: "PENDING"})
+	cfg := testConfig(&fakeWallet{})
+	cfg.Metrics = metrics.New("test")
+	targets := []Target{
+		{Algo: "RXM", Network: "TESTNET", Currency: "XTM"},
+		{Algo: "RXM", Network: "TESTNET", Currency: "XMR"},
+	}
+	if _, _, err := New(repo, cfg).CheckTargets(t.Context(), targets); err != nil {
+		t.Fatal(err)
+	}
+	for ticker, want := range map[string]float64{"XTM": 1, "XMR": 0} {
+		gauge := cfg.Metrics.DisbursementUnresolvedPayouts.WithLabelValues("RXM", "TESTNET", ticker)
+		if got := testutil.ToFloat64(gauge); got != want {
+			t.Errorf("%s unresolved = %v, want %v", ticker, got, want)
+		}
+	}
+}
+
+func TestRunOnce_AmountAndFeeMetricsByCurrency(t *testing.T) {
+	m := metrics.New("test")
+	repo := &fakeRepo{balances: map[string][]PayableBalance{
+		key("RXM", "TESTNET", "XMR"): {{ID: 1, PaymentAddress: "miner", PendingBalance: 120}},
+		key("RXM", "TESTNET", "XTM"): {{ID: 2, PaymentAddress: "miner", PendingBalance: 330}},
+	}}
+	cases := []struct {
+		ticker      string
+		amount, fee int64
+	}{{"XMR", 120, 3}, {"XTM", 330, 5}}
+	for _, tc := range cases {
+		cfg := testConfig(&fakeWallet{total: 1000, unlocked: 1000, transferFee: tc.fee})
+		cfg.Metrics = m
+		if _, err := New(repo, cfg).RunOnce(t.Context(), "RXM", "TESTNET", tc.ticker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range cases {
+		if got := testutil.ToFloat64(m.DisbursementAmountSentTotal.WithLabelValues("RXM", "TESTNET", tc.ticker)); got != float64(tc.amount) {
+			t.Errorf("%s sent = %v, want %d", tc.ticker, got, tc.amount)
+		}
+		if got := testutil.ToFloat64(m.DisbursementFeeTotal.WithLabelValues("RXM", "TESTNET", tc.ticker)); got != float64(tc.fee) {
+			t.Errorf("%s fee = %v, want %d", tc.ticker, got, tc.fee)
+		}
 	}
 }
 

@@ -185,7 +185,7 @@ func TestIntegrationSetForcePayout(t *testing.T) {
 	repo := db.NewRepository(pool)
 
 	// No matching balance row at all.
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "addr-none", nil); !errors.Is(err, db.ErrBalanceNotFound) {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "addr-none", nil); !errors.Is(err, db.ErrBalanceNotFound) {
 		t.Fatalf("SetForcePayout(no row): expected ErrBalanceNotFound, got %v", err)
 	}
 
@@ -195,7 +195,7 @@ func TestIntegrationSetForcePayout(t *testing.T) {
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "addr-zero", nil, 0); err != nil {
 		t.Fatalf("CreditBalance(0): %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "addr-zero", nil); !errors.Is(err, db.ErrBalanceNotFound) {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "addr-zero", nil); !errors.Is(err, db.ErrBalanceNotFound) {
 		t.Fatalf("SetForcePayout(zero balance): expected ErrBalanceNotFound, got %v", err)
 	}
 
@@ -203,7 +203,7 @@ func TestIntegrationSetForcePayout(t *testing.T) {
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "addr-ok", nil, 500); err != nil {
 		t.Fatalf("CreditBalance: %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "addr-ok", nil); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "addr-ok", nil); err != nil {
 		t.Fatalf("SetForcePayout: %v", err)
 	}
 	var forced bool
@@ -222,7 +222,7 @@ func TestIntegrationSetForcePayout(t *testing.T) {
 	if err := repo.CreditBalance(ctx, "RXM", "TESTNET", "XMR", "addr-multi", &pid, 200); err != nil {
 		t.Fatalf("CreditBalance(pid): %v", err)
 	}
-	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "addr-multi", &pid); err != nil {
+	if err := repo.SetForcePayout(ctx, "RXM", "TESTNET", "XMR", "addr-multi", &pid); err != nil {
 		t.Fatalf("SetForcePayout(pid): %v", err)
 	}
 	var noPidForced, pidForced bool
