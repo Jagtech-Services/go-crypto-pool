@@ -30,8 +30,8 @@ type fakeRepo struct {
 }
 
 type forcePayoutCall struct {
-	Algo, Network, PaymentAddress string
-	PaymentID                     *string
+	Algo, Network, Currency, PaymentAddress string
+	PaymentID                               *string
 }
 
 func newFakeRepo() *fakeRepo {
@@ -109,12 +109,9 @@ func (f *fakeRepo) UpdateUserThreshold(_ context.Context, username string, thres
 	return nil
 }
 
-func (f *fakeRepo) SetForcePayout(_ context.Context, algo, network, paymentAddress string, paymentID *string) error {
-	if f.forcePayoutErr != nil {
-		return f.forcePayoutErr
-	}
-	f.forcePayoutCalls = append(f.forcePayoutCalls, forcePayoutCall{Algo: algo, Network: network, PaymentAddress: paymentAddress, PaymentID: paymentID})
-	return nil
+func (f *fakeRepo) SetForcePayout(_ context.Context, algo, network, currency, paymentAddress string, paymentID *string) error {
+	f.forcePayoutCalls = append(f.forcePayoutCalls, forcePayoutCall{Algo: algo, Network: network, Currency: currency, PaymentAddress: paymentAddress, PaymentID: paymentID})
+	return f.forcePayoutErr
 }
 
 func newTestHandler(t *testing.T, repo Repository) *Handler {
@@ -453,7 +450,7 @@ func TestForcePayment_DefaultsAlgoAndNetwork(t *testing.T) {
 	repo := newFakeRepo()
 	h := newTestHandler(t, repo) // Config.Network = TESTNET
 
-	rr := doReq(t, h.Mux(), http.MethodPost, "/user/forcePayment", `{"username":"addr1"}`, nil)
+	rr := doReq(t, h.Mux(), http.MethodPost, "/user/forcePayment", `{"username":"addr1","currency":"xmr"}`, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
 	}
@@ -461,7 +458,7 @@ func TestForcePayment_DefaultsAlgoAndNetwork(t *testing.T) {
 		t.Fatalf("expected 1 SetForcePayout call, got %d", len(repo.forcePayoutCalls))
 	}
 	call := repo.forcePayoutCalls[0]
-	if call.Algo != "RXM" || call.Network != "TESTNET" || call.PaymentAddress != "addr1" || call.PaymentID != nil {
+	if call.Algo != "RXM" || call.Network != "TESTNET" || call.Currency != "XMR" || call.PaymentAddress != "addr1" || call.PaymentID != nil {
 		t.Fatalf("unexpected call: %+v", call)
 	}
 }
@@ -475,7 +472,7 @@ func TestForcePayment_SplitsPaymentID(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 	call := repo.forcePayoutCalls[0]
-	if call.Algo != "RXT" || call.Network != "MAINNET" || call.PaymentAddress != "addr1" || call.PaymentID == nil || *call.PaymentID != "deadbeef" {
+	if call.Algo != "RXT" || call.Network != "MAINNET" || call.Currency != "XTM" || call.PaymentAddress != "addr1" || call.PaymentID == nil || *call.PaymentID != "deadbeef" {
 		t.Fatalf("unexpected call: %+v", call)
 	}
 }
@@ -485,7 +482,10 @@ func TestForcePayment_NotFound(t *testing.T) {
 	repo.forcePayoutErr = ErrBalanceNotFound
 	h := newTestHandler(t, repo)
 
-	rr := doReq(t, h.Mux(), http.MethodPost, "/user/forcePayment", `{"username":"addr1"}`, nil)
+	rr := doReq(t, h.Mux(), http.MethodPost, "/user/forcePayment", `{"username":"addr1","currency":"XMR"}`, nil)
+	if len(repo.forcePayoutCalls) != 1 {
+		t.Fatalf("expected a repository lookup, got %v", repo.forcePayoutCalls)
+	}
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400, body = %s", rr.Code, rr.Body.String())
 	}
@@ -501,6 +501,63 @@ func TestForcePayment_MissingUsername(t *testing.T) {
 	rr := doReq(t, h.Mux(), http.MethodPost, "/user/forcePayment", `{}`, nil)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rr.Code)
+	}
+}
+
+func TestForcePaymentCurrencySelection(t *testing.T) {
+	for _, tc := range []struct {
+		body, algo, currency string
+	}{
+		{`{"username":"AddrA.IdB","algo":"rxm","currency":"xtm","network":"testnet"}`, "RXM", "XTM"},
+		{`{"username":"AddrA.IdB","algo":"RXM","currency":"XMR"}`, "RXM", "XMR"},
+		{`{"username":"AddrA.IdB","algo":"C29"}`, "C29", "XTM"},
+		{`{"username":"AddrA.IdB","algo":"SHA3X"}`, "SHA3X", "XTM"},
+		{`{"username":"AddrA.IdB","algo":"XMR"}`, "XMR", "XMR"},
+		{`{"username":"AddrA.IdB","algo":"zeph"}`, "ZEPH", "ZEPH"},
+	} {
+		t.Run(tc.algo+"-"+tc.currency, func(t *testing.T) {
+			repo := newFakeRepo()
+			rr := doReq(t, newTestHandler(t, repo).Mux(), http.MethodPost, "/user/forcePayment", tc.body, nil)
+			if rr.Code != http.StatusOK || len(repo.forcePayoutCalls) != 1 {
+				t.Fatalf("status %d, body %s, calls %v", rr.Code, rr.Body, repo.forcePayoutCalls)
+			}
+			var reply struct{ Msg, Currency string }
+			if err := json.Unmarshal(rr.Body.Bytes(), &reply); err != nil || reply.Currency != tc.currency || reply.Msg != "Balance flagged for early payout" {
+				t.Fatalf("unexpected force-payment response: %v %s", err, rr.Body)
+			}
+			call := repo.forcePayoutCalls[0]
+			if call.Algo != tc.algo || call.Currency != tc.currency || call.Network != "TESTNET" ||
+				call.PaymentAddress != "AddrA" || call.PaymentID == nil || *call.PaymentID != "IdB" {
+				t.Fatalf("unexpected payout identity %+v", call)
+			}
+		})
+	}
+}
+
+func TestForcePaymentInvalidSelectionDoesNotWrite(t *testing.T) {
+	for _, body := range []string{
+		`{"username":"addr"}`,
+		`{"username":"addr","algo":"RXM"}`,
+		`{"username":"addr","algo":"RXM","currency":""}`,
+		`{"username":"addr","algo":"RXT","currency":""}`,
+		`{"username":"addr","algo":"RXT","currency":null}`,
+		`{"username":"addr","currency":"XMR","currency":"XTM"}`,
+		`{"username":"addr","currency":"ZEPH"}`,
+		`{"username":"addr","algo":"RXT","currency":"XMR"}`,
+		`{"username":"addr","algo":"XMR","currency":"XTM"}`,
+		`{"username":"addr","algo":"SAL","currency":"XMR"}`,
+		`{"username":"addr","algo":"unknown","currency":"XMR"}`,
+		`{"username":"addr","network":"invalid","currency":"XMR"}`,
+		`{"username":".id","currency":"XMR"}`,
+		`{"username":"addr","currency":123}`,
+		`{"username":"addr","algo":"RXT","curreny":"XMR"}`,
+		`{"username":"addr","currency":"XMR"} {}`,
+	} {
+		repo := newFakeRepo()
+		rr := doReq(t, newTestHandler(t, repo).Mux(), http.MethodPost, "/user/forcePayment", body, nil)
+		if rr.Code != http.StatusBadRequest || len(repo.forcePayoutCalls) != 0 || !strings.Contains(rr.Body.String(), `"success":false`) {
+			t.Fatalf("request %s: status %d, response %s, writes %v", body, rr.Code, rr.Body, repo.forcePayoutCalls)
+		}
 	}
 }
 

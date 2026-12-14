@@ -23,12 +23,15 @@
 // caller's request carries no algo hint, mirroring legacy's own
 // single-algo (Monero/SXMR) assumption; an explicit ?algo=<ALGO>
 // query parameter, when present, overrides the default and is passed
-// straight through to the underlying Repository call (which performs
-// its own real validation — an unrecognized algo surfaces as a 500
-// from the underlying query, not a bespoke validator grown here).
+// through to the underlying Repository call.
 // Network works the same way: an omitted ?network= defaults to this
 // backend's own Config.Network (mirroring statsapi.Config.Network's
 // identical role), with an explicit override passed straight through.
+//
+// Miner balances, payment histories and the latest pool payment use
+// one currency at a time. Omitting ?currency= selects the primary coin
+// for that algorithm. RXM defaults to XMR and also supports XTM.
+// Block history includes both legs, each labeled with its currency.
 //
 // # Real, explicitly flagged gaps
 //
@@ -89,6 +92,7 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/addressmap"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/networkapi"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/statsapi"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
@@ -133,17 +137,18 @@ const identifiersFreshWindowSeconds = 10 * 60
 // direction reason every other backend subpackage's own XxxRecord
 // type exists (see e.g. statsapi.BalanceRecord's doc comment).
 type BlockRecord struct {
-	Algo       string
-	Network    string
-	PoolType   string
-	Hash       string
-	Height     int64
-	Difficulty int64
-	Shares     int64
-	Timestamp  int64
-	Unlocked   bool
-	Valid      bool
-	Value      *int64
+	Algo           string
+	Network        string
+	PoolType       string
+	Hash           string
+	Height         int64
+	Difficulty     int64
+	Shares         int64
+	Timestamp      int64
+	Unlocked       bool
+	Valid          bool
+	Value          *int64
+	MergeMineChain *string
 }
 
 // BlocksRepository is the narrow, additive read surface
@@ -159,6 +164,7 @@ type BlocksRepository interface {
 // handlers — mirrors db.Payout field-for-field.
 type PayoutRecord struct {
 	ID          int64
+	Currency    string
 	Status      string
 	BalanceIDs  []int64
 	Amount      int64
@@ -167,11 +173,10 @@ type PayoutRecord struct {
 	CompletedAt *time.Time
 }
 
-// PayoutsRepository is the narrow, additive read surface the payments
-// handlers depend on. *db.Repository satisfies this via ListPayouts
-// (see internal/backend/db/legacyapi_reads.go); tests inject a fake.
+// PayoutsRepository restricts sent transactions to the selected currency
+// and optional miner identity before counting or paginating the results.
 type PayoutsRepository interface {
-	ListPayouts(ctx context.Context, algo, network string, paymentAddress *string, limit, offset int) ([]PayoutRecord, int64, error)
+	ListPayouts(ctx context.Context, algo, network, currency string, paymentAddress, paymentID *string, limit, offset int) ([]PayoutRecord, int64, error)
 }
 
 // IdentifierRecord is one `miner_identifiers` row as needed by this
@@ -319,6 +324,22 @@ func resolveAlgo(raw string) string {
 		return DefaultAlgo
 	}
 	return raw
+}
+
+// URL.Query silently drops malformed values. A bad currency selector must
+// never turn into a request for the primary currency.
+func parsePayoutQuery(raw string) (q url.Values, algo, ticker string, err error) {
+	q, err = url.ParseQuery(raw)
+	if err != nil {
+		return nil, "", "", errors.New("malformed payout query")
+	}
+	algo = resolveAlgo(q.Get("algo"))
+	ticker = strings.TrimSpace(q.Get("currency"))
+	if q.Has("currency") && (len(q["currency"]) != 1 || ticker == "") {
+		return nil, "", "", errors.New("expected one nonempty currency")
+	}
+	ticker, err = currency.ForRead(algo, ticker)
+	return q, algo, ticker, err
 }
 
 // networkDBString mirrors statsapi/networkapi/cmd/backend's own

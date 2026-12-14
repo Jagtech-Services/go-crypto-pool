@@ -165,6 +165,8 @@ type BlockPayoutRun struct {
 // BlockPayoutOutcome summarizes one Repository.ApplyBlockPayout call.
 // Mirrors db.BlockPayoutOutcome field-for-field.
 type BlockPayoutOutcome struct {
+	// Currency comes from the recorded block and is empty on a no-op.
+	Currency string
 	// AlreadyApplied is true when this block's payout had already
 	// been applied by an earlier, committed run — this call credited
 	// nothing. TotalPaid/Credited then describe that original run.
@@ -510,6 +512,8 @@ func (c *Calculator) CalculateSolo(ctx context.Context, algo string, height, blo
 // "PPS/PPLNS/Solo payout cycle complete..." log line every legacy
 // calculate*Payments function prints at the end of its run.
 type ApplyResult struct {
+	// Currency labels new credits. AlreadyApplied retries leave it empty.
+	Currency string
 	// TotalPaid is the sum of every credited payment, in atomic units
 	// (legacy's `totalPayments`).
 	TotalPaid int64
@@ -613,6 +617,7 @@ func (c *Calculator) Apply(ctx context.Context, b MaturedBlock, data map[string]
 		return ApplyResult{}, fmt.Errorf("payout: Apply: block %d (%s/%s height %d): %w", b.ID, b.Algo, b.Network, b.Height, err)
 	}
 	return ApplyResult{
+		Currency:       outcome.Currency,
 		TotalPaid:      outcome.TotalPaid,
 		Credited:       outcome.Credited,
 		AlreadyApplied: outcome.AlreadyApplied,
@@ -678,7 +683,7 @@ func (c *Calculator) RunForMaturedBlock(ctx context.Context, blockID int64, algo
 		// and counting its (historical) total again would double the
 		// metric on every unlocker retry.
 		if err == nil && !result.AlreadyApplied {
-			c.cfg.Metrics.PayoutAmountCreditedTotal.WithLabelValues(algo, network).Add(float64(result.TotalPaid))
+			c.cfg.Metrics.PayoutAmountCreditedTotal.WithLabelValues(algo, network, result.Currency).Add(float64(result.TotalPaid))
 		}
 	}()
 

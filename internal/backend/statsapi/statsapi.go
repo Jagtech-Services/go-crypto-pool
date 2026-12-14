@@ -16,12 +16,10 @@
 // Endpoints:
 //
 //   - GET /api/v1/stats/balance?payment_address=<addr>[&algo=<ALGO>]
-//     [&network=<NETWORK>][&payment_id=<id>]
-//     Returns every `balance` row (pending_balance/paid_balance) for
-//     that payment address, optionally narrowed by algo/network/
-//     payment_id. algo/network are optional filters here (a miner may
-//     mine more than one algo/coin with the same address across a
-//     multi-coin pool operator's backends).
+//     [&network=<NETWORK>][&payment_id=<id>][&currency=<TICKER>]
+//     Returns each balance with its currency and atomic-unit pending
+//     and paid amounts. RXM can have separate XMR and XTM rows for
+//     the same payment address and ID. Omit currency to return both.
 //
 //   - GET /api/v1/stats/hashrate?payment_address=<addr>&algo=<ALGO>
 //     [&network=<NETWORK>][&payment_id=<id>][&window=<seconds>]
@@ -99,9 +97,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -138,6 +139,7 @@ const globalPoolType = "GLOBAL"
 type BalanceRecord struct {
 	Algo           string
 	Network        string
+	Currency       string
 	PaymentAddress string
 	PaymentID      *string
 	PendingBalance int64
@@ -437,6 +439,7 @@ func parseWindowSeconds(raw string) (int64, error) {
 type balanceResponseRow struct {
 	Algo           string  `json:"algo"`
 	Network        string  `json:"network"`
+	Currency       string  `json:"currency"`
 	PaymentAddress string  `json:"payment_address"`
 	PaymentID      *string `json:"payment_id,omitempty"`
 	PendingBalance int64   `json:"pending_balance"`
@@ -446,27 +449,45 @@ type balanceResponseRow struct {
 
 func (h *Handler) handleBalance(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	q := r.URL.Query()
+	reject := func(msg string) {
+		h.m.ObserveRequest("balance", "rejected", time.Since(start))
+		writeJSONErr(w, http.StatusBadRequest, msg)
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		reject("malformed balance query")
+		return
+	}
 	paymentAddress := q.Get("payment_address")
 	if paymentAddress == "" {
-		h.m.ObserveRequest("balance", "rejected", time.Since(start))
-		writeJSONErr(w, http.StatusBadRequest, "payment_address is required")
+		reject("payment_address is required")
 		return
 	}
 
-	algo := q.Get("algo")
-	if algo != "" {
-		if err := validateAlgoParam(algo); err != nil {
-			h.m.ObserveRequest("balance", "rejected", time.Since(start))
-			writeJSONErr(w, http.StatusBadRequest, err.Error())
+	algo := strings.ToUpper(strings.TrimSpace(q.Get("algo")))
+	if algo != "" && currency.ForBlock(algo, nil) == "" {
+		reject("unknown balance algorithm")
+		return
+	}
+	ticker := strings.ToUpper(strings.TrimSpace(q.Get("currency")))
+	if q.Has("currency") {
+		if len(q["currency"]) != 1 || ticker == "" {
+			reject("specify exactly one non-empty currency")
+			return
+		}
+		if err := currency.Validate(algo, ticker); err != nil {
+			reject(err.Error())
 			return
 		}
 	}
 
-	network, err := h.resolveNetwork(q.Get("network"), false)
+	network, err := h.resolveNetwork(strings.ToUpper(strings.TrimSpace(q.Get("network"))), false)
 	if err != nil {
-		h.m.ObserveRequest("balance", "rejected", time.Since(start))
-		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		reject(err.Error())
+		return
+	}
+	if network != "" && network != "MAINNET" && network != "TESTNET" {
+		reject("network must be MAINNET or TESTNET")
 		return
 	}
 
@@ -479,9 +500,13 @@ func (h *Handler) handleBalance(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]balanceResponseRow, 0, len(rows))
 	for _, b := range rows {
+		if ticker != "" && ticker != b.Currency {
+			continue
+		}
 		out = append(out, balanceResponseRow{
 			Algo:           b.Algo,
 			Network:        b.Network,
+			Currency:       b.Currency,
 			PaymentAddress: b.PaymentAddress,
 			PaymentID:      b.PaymentID,
 			PendingBalance: b.PendingBalance,

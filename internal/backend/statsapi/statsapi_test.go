@@ -94,7 +94,7 @@ func doGet(t *testing.T, mux *http.ServeMux, target string) *httptest.ResponseRe
 
 func TestHandleBalance_OK(t *testing.T) {
 	repo := &fakeRepo{balances: []BalanceRecord{
-		{Algo: "RXT", Network: "TESTNET", PaymentAddress: "addr-1", PendingBalance: 100, PaidBalance: 50, UpdatedAt: time.Unix(0, 0)},
+		{Algo: "RXT", Network: "TESTNET", Currency: "XTM", PaymentAddress: "addr-1", PendingBalance: 100, PaidBalance: 50, UpdatedAt: time.Unix(0, 0)},
 	}}
 	h := NewHandler(repo, Config{})
 	rr := doGet(t, h.Mux(), "/api/v1/stats/balance?payment_address=addr-1")
@@ -111,8 +111,82 @@ func TestHandleBalance_OK(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(resp.Balances) != 1 || resp.Balances[0].PendingBalance != 100 || resp.Balances[0].PaidBalance != 50 {
+	if len(resp.Balances) != 1 || resp.Balances[0].Currency != "XTM" || resp.Balances[0].PendingBalance != 100 || resp.Balances[0].PaidBalance != 50 {
 		t.Errorf("unexpected balances: %+v", resp.Balances)
+	}
+}
+
+func TestHandleBalanceSeparateCurrencies(t *testing.T) {
+	id := "IdB"
+	repo := &fakeRepo{balances: []BalanceRecord{
+		{Algo: "RXM", Network: "TESTNET", Currency: "XMR", PaymentAddress: "AddrA", PaymentID: &id, PendingBalance: 73, PaidBalance: 21},
+		{Algo: "RXM", Network: "TESTNET", Currency: "XTM", PaymentAddress: "AddrA", PaymentID: &id, PendingBalance: 17, PaidBalance: 42},
+	}}
+	mux := NewHandler(repo, Config{Network: poolpb.Network_NETWORK_TESTNET}).Mux()
+	type row struct {
+		Currency string `json:"currency"`
+		Pending  int64  `json:"pending_balance"`
+		Paid     int64  `json:"paid_balance"`
+		ID       string `json:"payment_id"`
+	}
+	xmr := row{"XMR", 73, 21, id}
+	xtm := row{"XTM", 17, 42, id}
+	for _, tc := range []struct {
+		query, algo string
+		want        []row
+	}{
+		{"&algo=rxm", "RXM", []row{xmr, xtm}},
+		{"&algo=RXM&currency=XMR", "RXM", []row{xmr}},
+		{"&algo=rxm&currency=xtm&network=testnet", "RXM", []row{xtm}},
+		{"&currency=XTM", "", []row{xtm}},
+		{"&currency=ARQ", "", []row{}},
+	} {
+		rr := doGet(t, mux, "/api/v1/stats/balance?payment_address=AddrA&payment_id=IdB"+tc.query)
+		if rr.Code != http.StatusOK || repo.gotAlgo != tc.algo || repo.gotNetwork != "TESTNET" ||
+			repo.gotAddr != "AddrA" || repo.gotPaymentID == nil || *repo.gotPaymentID != id {
+			t.Fatalf("query %s: status %d, response %s, repo %+v", tc.query, rr.Code, rr.Body, repo)
+		}
+		var resp struct {
+			Balances []row `json:"balances"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || resp.Balances == nil || len(resp.Balances) != len(tc.want) {
+			t.Fatalf("query %s: response %s, err %v", tc.query, rr.Body, err)
+		}
+		for i, want := range tc.want {
+			if got := resp.Balances[i]; got != want {
+				t.Errorf("query %s: got %+v, want %+v", tc.query, got, want)
+			}
+		}
+	}
+}
+
+func TestHandleBalanceStandalone(t *testing.T) {
+	repo := &fakeRepo{balances: []BalanceRecord{
+		{Algo: "ZEPH", Network: "TESTNET", Currency: "ZEPH", PaymentAddress: "miner", PaidBalance: 19},
+	}}
+	mux := NewHandler(repo, Config{}).Mux()
+	for _, suffix := range []string{"", "&currency=zeph"} {
+		rr := doGet(t, mux, "/api/v1/stats/balance?payment_address=miner&algo=zeph"+suffix)
+		var resp struct {
+			Balances []balanceResponseRow `json:"balances"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || rr.Code != http.StatusOK || repo.gotAlgo != "ZEPH" ||
+			len(resp.Balances) != 1 || resp.Balances[0].Currency != "ZEPH" || resp.Balances[0].PaidBalance != 19 {
+			t.Fatalf("query %s: status %d, response %s, err %v", suffix, rr.Code, rr.Body, err)
+		}
+	}
+}
+
+func TestHandleBalanceInvalidCurrency(t *testing.T) {
+	for _, query := range []string{
+		"currency=", "currency=%20", "currency=%zz", "currency=UNKNOWN", "currency=XTM&currency=XMR",
+		"algo=RXT&currency=XMR", "algo=RXM&currency=ARQ", "algo=XMR&currency=XTM", "algo=SAL&currency=XMR",
+	} {
+		repo := &fakeRepo{}
+		rr := doGet(t, NewHandler(repo, Config{}).Mux(), "/api/v1/stats/balance?payment_address=miner&"+query)
+		if rr.Code != http.StatusBadRequest || repo.gotAddr != "" {
+			t.Errorf("query %s: status %d, unexpected repository address %q", query, rr.Code, repo.gotAddr)
+		}
 	}
 }
 

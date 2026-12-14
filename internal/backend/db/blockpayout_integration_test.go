@@ -191,6 +191,9 @@ func TestIntegrationApplyBlockPayoutIsIdempotent(t *testing.T) {
 	if !second.AlreadyApplied {
 		t.Fatal("ApplyBlockPayout (second): got AlreadyApplied=false, want true")
 	}
+	if first.Currency != "XMR" || second.Currency != "" {
+		t.Fatalf("new credit currency = %q, retry currency = %q", first.Currency, second.Currency)
+	}
 	if second.TotalPaid != first.TotalPaid || second.Credited != first.Credited {
 		t.Fatalf("ApplyBlockPayout (second): got %+v, want the ORIGINAL run's recorded totals %+v", second, first)
 	}

@@ -25,6 +25,7 @@ import (
 	tariaddress "github.com/Jagtech-Services/go-tari-lib/v3/address"
 	xmraddress "github.com/Jagtech-Services/go-xmr-lib/support"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/networkapi"
 )
 
@@ -84,10 +85,10 @@ type Config struct {
 	DevDonationPercent     float64
 	PoolDevDonationPercent float64
 
-	// MinWalletPayoutAtomic mirrors GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC
-	// -- a real value (the same minimum this backend's own
-	// disbursement engine enforces).
+	// MinWalletPayoutAtomic retains the primary XMR minimum for legacy
+	// clients. PayoutsByCurrency exposes all effective amounts by ticker.
 	MinWalletPayoutAtomic int64
+	PayoutsByCurrency     map[string]currency.PayoutAmounts
 
 	// MaturityDepth mirrors whichever of
 	// GCPOOL_UNLOCKER_TARI_MATURITY/GCPOOL_UNLOCKER_MONERO_MATURITY
@@ -163,7 +164,8 @@ type configResponse struct {
 	BTCFee float64 `json:"btc_fee"`
 
 	// MinWalletPayout: real value (see Config.MinWalletPayoutAtomic).
-	MinWalletPayout int64 `json:"min_wallet_payout"`
+	MinWalletPayout   int64                             `json:"min_wallet_payout"`
+	PayoutsByCurrency map[string]currency.PayoutAmounts `json:"payouts_by_currency,omitempty"`
 
 	// MinBTCPayout: PLACEHOLDER, no Bitcoin equivalent exists.
 	MinBTCPayout int64 `json:"min_btc_payout"`
@@ -198,6 +200,7 @@ func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 		SoloFee:           h.cfg.SoloFeePercent,
 		BTCFee:            0,
 		MinWalletPayout:   h.cfg.MinWalletPayoutAtomic,
+		PayoutsByCurrency: h.cfg.PayoutsByCurrency,
 		MinBTCPayout:      0,
 		ManualWallet:      "",
 		ManualPaymentID:   "",

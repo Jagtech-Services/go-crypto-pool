@@ -31,6 +31,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 )
 
 // ListBlocks returns up to limit `blocks` rows for (algo, network),
@@ -91,13 +93,13 @@ func (r *Repository) ListBlocks(ctx context.Context, algo, network, poolType str
 	return out, nil
 }
 
-// Payout is one `payouts` row, as needed by the legacyapi wrapper's
-// read-only payment-history endpoints — mirrors the `payouts` table's
-// columns 1:1 (see migrations/0002_wallet_disbursements.up.sql).
+// Payout describes a single payment batch for the history endpoints.
+// Amount is the batch total in atomic units of Currency.
 type Payout struct {
 	ID          int64
 	Algo        string
 	Network     string
+	Currency    string
 	Status      string
 	BalanceIDs  []int64
 	Amount      int64
@@ -108,31 +110,18 @@ type Payout struct {
 	CompletedAt *time.Time
 }
 
-// ListPayouts returns up to limit real, SENT `payouts` rows for
-// (algo, network), newest (highest id) first, skipping the first
-// offset matching rows, and the total number of matching rows
-// (ignoring limit/offset — a single COUNT(*) OVER() window function
-// alongside the paginated rows, rather than a second round-trip
-// query). Only SENT rows are returned — legacy's /pool/payments and
-// /miner/:address/payments both describe actual, completed payments
-// ("payment history"), not this schema's superset of PENDING/FAILED
-// attempt records (see disburse's doc comment on the payouts status
-// lifecycle) — a FAILED attempt moved no real coin and a PENDING one
-// hasn't yet, so neither belongs in a "payments made" listing.
-//
-// paymentAddress, when non-nil, narrows to payouts whose balance_ids
-// overlaps the given address's own `balance` row ids for (algo,
-// network) — payouts has no payment_address column of its own (see
-// this table's migration doc comment: it records one row per real
-// Transfer RPC call, which can span multiple balance rows/addresses
-// in one batch), so this is necessarily a two-step lookup (resolve
-// the address's balance ids, then filter payouts on array overlap)
-// rather than a single flat WHERE clause.
-func (r *Repository) ListPayouts(ctx context.Context, algo, network string, paymentAddress *string, limit, offset int) ([]Payout, int64, error) {
+// ListPayouts returns the newest SENT batches and the total number of
+// matching batches before pagination. Currency is required even for a
+// pool-wide listing. A nil paymentID includes every ID for the address.
+// An empty ID matches the same rows as a stored NULL, as in MinerBalances.
+func (r *Repository) ListPayouts(ctx context.Context, algo, network, ticker string, paymentAddress, paymentID *string, limit, offset int) ([]Payout, int64, error) {
 	if err := ValidateAlgo(algo); err != nil {
 		return nil, 0, err
 	}
 	if err := ValidateNetwork(network); err != nil {
+		return nil, 0, err
+	}
+	if err := currency.Validate(algo, ticker); err != nil {
 		return nil, 0, err
 	}
 	if limit <= 0 {
@@ -142,34 +131,24 @@ func (r *Repository) ListPayouts(ctx context.Context, algo, network string, paym
 		offset = 0
 	}
 
-	var sb strings.Builder
-	sb.WriteString(`
-		SELECT id, algo, network, status, balance_ids, amount, fee, tx_hash, error, created_at, completed_at,
-		       COUNT(*) OVER() AS total_count
-		FROM payouts
-		WHERE algo = $1 AND network = $2 AND status = 'SENT'`)
-	args := []any{algo, network}
-
-	if paymentAddress != nil {
-		balanceIDs, err := r.balanceIDsForAddress(ctx, algo, network, *paymentAddress)
-		if err != nil {
-			return nil, 0, err
-		}
-		if len(balanceIDs) == 0 {
-			// No balance rows at all for this address -- it can never
-			// have a matching payout, and `balance_ids && '{}'::bigint[]`
-			// is never true anyway, so short-circuit rather than issue
-			// a query that would just return zero rows the long way.
-			return nil, 0, nil
-		}
-		args = append(args, balanceIDs)
-		fmt.Fprintf(&sb, " AND balance_ids && $%d", len(args))
+	scope := ` FROM payouts
+		WHERE algo = $1 AND network = $2 AND currency = $3 AND status = 'SENT'`
+	args := []any{algo, network, ticker}
+	if paymentAddress != nil || paymentID != nil {
+		// A single batch can cover multiple IDs for this address. Array
+		// overlap counts it once, even if several of its balances match.
+		scope += ` AND balance_ids && ARRAY(
+			SELECT id FROM balance
+			WHERE algo = $1 AND network = $2 AND currency = $3
+			  AND ($4::text IS NULL OR payment_address = $4)
+			  AND ($5::text IS NULL OR COALESCE(payment_id, '') = $5)
+		)`
+		args = append(args, paymentAddress, paymentID)
 	}
-
-	args = append(args, limit, offset)
-	fmt.Fprintf(&sb, " ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-
-	rows, err := r.pool.Query(ctx, sb.String(), args...)
+	const columns = `SELECT id, algo, network, currency, status, balance_ids, amount,
+		fee, tx_hash, error, created_at, completed_at, COUNT(*) OVER()`
+	page := fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	rows, err := r.pool.Query(ctx, columns+scope+page, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("db: listing payouts: %w", err)
 	}
@@ -179,7 +158,7 @@ func (r *Repository) ListPayouts(ctx context.Context, algo, network string, paym
 	var total int64
 	for rows.Next() {
 		var p Payout
-		if err := rows.Scan(&p.ID, &p.Algo, &p.Network, &p.Status, &p.BalanceIDs, &p.Amount, &p.Fee, &p.TxHash, &p.Error, &p.CreatedAt, &p.CompletedAt, &total); err != nil {
+		if err := rows.Scan(&p.ID, &p.Algo, &p.Network, &p.Currency, &p.Status, &p.BalanceIDs, &p.Amount, &p.Fee, &p.TxHash, &p.Error, &p.CreatedAt, &p.CompletedAt, &total); err != nil {
 			return nil, 0, fmt.Errorf("db: scanning payout row: %w", err)
 		}
 		out = append(out, p)
@@ -187,34 +166,13 @@ func (r *Repository) ListPayouts(ctx context.Context, algo, network string, paym
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("db: iterating payout rows: %w", err)
 	}
-	return out, total, nil
-}
-
-// balanceIDsForAddress returns every `balance` row id for (algo,
-// network, paymentAddress) -- ListPayouts' own small helper query for
-// resolving a payment address down to the balance_ids it needs to
-// overlap-match against `payouts.balance_ids`. Not exported: it has
-// no standalone use outside ListPayouts' two-step lookup.
-func (r *Repository) balanceIDsForAddress(ctx context.Context, algo, network, paymentAddress string) ([]int64, error) {
-	const stmt = `SELECT id FROM balance WHERE algo = $1 AND network = $2 AND payment_address = $3`
-	rows, err := r.pool.Query(ctx, stmt, algo, network, paymentAddress)
-	if err != nil {
-		return nil, fmt.Errorf("db: resolving balance ids for %s: %w", paymentAddress, err)
-	}
-	defer rows.Close()
-
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("db: scanning balance id row: %w", err)
+	// A page past the last result has no row to carry the window count.
+	if offset > 0 && len(out) == 0 {
+		if err := r.pool.QueryRow(ctx, "SELECT COUNT(*)"+scope, args...).Scan(&total); err != nil {
+			return nil, 0, fmt.Errorf("db: counting payouts: %w", err)
 		}
-		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("db: iterating balance id rows: %w", err)
-	}
-	return ids, nil
+	return out, total, nil
 }
 
 // MinerIdentifier is one `miner_identifiers` row, as needed by the

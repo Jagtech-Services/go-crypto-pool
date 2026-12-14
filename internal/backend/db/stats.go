@@ -17,11 +17,12 @@ import (
 	"time"
 )
 
-// Balance is one `balance` table row, as needed by the miner stats
-// API. Mirrors the `balance` table's columns 1:1 (see migrations).
+// Balance is the miner stats view of one balance row. RXM can have
+// separate XMR and XTM balances for the same address and payment ID.
 type Balance struct {
 	Algo           string
 	Network        string
+	Currency       string
 	PaymentAddress string
 	PaymentID      *string
 	PendingBalance int64
@@ -39,7 +40,7 @@ type Balance struct {
 // CreditBalance/uq_balance_identity's COALESCE(payment_id, ”)
 // identity convention elsewhere in this package.
 //
-// Results are ordered by (algo, network, COALESCE(payment_id, ”))
+// Results are ordered by algorithm, network, payment ID and currency
 // for a deterministic response shape.
 func (r *Repository) MinerBalances(ctx context.Context, paymentAddress, algo, network string, paymentID *string) ([]Balance, error) {
 	if paymentAddress == "" {
@@ -57,7 +58,7 @@ func (r *Repository) MinerBalances(ctx context.Context, paymentAddress, algo, ne
 	}
 
 	var sb strings.Builder
-	sb.WriteString(`SELECT algo, network, payment_address, payment_id, pending_balance, paid_balance, updated_at
+	sb.WriteString(`SELECT algo, network, currency, payment_address, payment_id, pending_balance, paid_balance, updated_at
 		FROM balance
 		WHERE payment_address = $1`)
 	args := []any{paymentAddress}
@@ -74,7 +75,7 @@ func (r *Repository) MinerBalances(ctx context.Context, paymentAddress, algo, ne
 		args = append(args, *paymentID)
 		fmt.Fprintf(&sb, " AND COALESCE(payment_id, '') = $%d", len(args))
 	}
-	sb.WriteString(" ORDER BY algo, network, COALESCE(payment_id, '')")
+	sb.WriteString(" ORDER BY algo, network, COALESCE(payment_id, ''), currency")
 
 	rows, err := r.pool.Query(ctx, sb.String(), args...)
 	if err != nil {
@@ -85,7 +86,7 @@ func (r *Repository) MinerBalances(ctx context.Context, paymentAddress, algo, ne
 	var out []Balance
 	for rows.Next() {
 		var b Balance
-		if err := rows.Scan(&b.Algo, &b.Network, &b.PaymentAddress, &b.PaymentID, &b.PendingBalance, &b.PaidBalance, &b.UpdatedAt); err != nil {
+		if err := rows.Scan(&b.Algo, &b.Network, &b.Currency, &b.PaymentAddress, &b.PaymentID, &b.PendingBalance, &b.PaidBalance, &b.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("db: scanning miner balance row: %w", err)
 		}
 		out = append(out, b)

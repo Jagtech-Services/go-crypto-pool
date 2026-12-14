@@ -80,8 +80,8 @@ func TestIntegrationRXMBlockPayoutCreditsCorrectCurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyBlockPayout (primary/Monero leg): %v", err)
 	}
-	if primaryOutcome.AlreadyApplied || primaryOutcome.Credited != 1 || primaryOutcome.TotalPaid != 111111 {
-		t.Fatalf("ApplyBlockPayout (primary leg): got %+v, want a fresh run crediting 111111", primaryOutcome)
+	if primaryOutcome.Currency != "XMR" || primaryOutcome.AlreadyApplied || primaryOutcome.Credited != 1 || primaryOutcome.TotalPaid != 111111 {
+		t.Fatalf("ApplyBlockPayout (primary leg): got %+v, want a fresh run crediting 111111 XMR atomic units", primaryOutcome)
 	}
 
 	// --- Secondary/Tari leg: merge_mine_chain = 'TARI' ----------------
@@ -100,8 +100,8 @@ func TestIntegrationRXMBlockPayoutCreditsCorrectCurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyBlockPayout (secondary/Tari leg): %v", err)
 	}
-	if secondaryOutcome.AlreadyApplied || secondaryOutcome.Credited != 1 || secondaryOutcome.TotalPaid != 222222 {
-		t.Fatalf("ApplyBlockPayout (secondary leg): got %+v, want a fresh run crediting 222222", secondaryOutcome)
+	if secondaryOutcome.Currency != "XTM" || secondaryOutcome.AlreadyApplied || secondaryOutcome.Credited != 1 || secondaryOutcome.TotalPaid != 222222 {
+		t.Fatalf("ApplyBlockPayout (secondary leg): got %+v, want a fresh run crediting 222222 XTM atomic units", secondaryOutcome)
 	}
 
 	// --- The actual assertion: two DISTINCT balance rows --------------
@@ -182,8 +182,8 @@ func TestIntegrationNonRXMBlockPayoutAlwaysCreditsXTM(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ApplyBlockPayout (%s): %v", algo, err)
 		}
-		if outcome.TotalPaid != 5000 {
-			t.Fatalf("ApplyBlockPayout (%s): got %+v, want TotalPaid=5000", algo, outcome)
+		if outcome.Currency != "XTM" || outcome.TotalPaid != 5000 {
+			t.Fatalf("ApplyBlockPayout (%s): got %+v, want 5000 XTM atomic units", algo, outcome)
 		}
 
 		var currency string
@@ -233,8 +233,8 @@ func TestIntegrationStandaloneCoinBlockPayoutCreditsOwnTicker(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ApplyBlockPayout (%s): %v", algo, err)
 		}
-		if outcome.TotalPaid != 7777 {
-			t.Fatalf("ApplyBlockPayout (%s): got %+v, want TotalPaid=7777", algo, outcome)
+		if outcome.Currency != algo || outcome.TotalPaid != 7777 {
+			t.Fatalf("ApplyBlockPayout (%s): got %+v, want 7777 atomic units of its own ticker", algo, outcome)
 		}
 
 		var balanceCurrency string

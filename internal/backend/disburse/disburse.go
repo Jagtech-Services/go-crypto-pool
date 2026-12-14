@@ -566,7 +566,7 @@ func (e *Engine) RunOnce(ctx context.Context, algo, network, currency string) (R
 	if err != nil {
 		return result, fmt.Errorf("disburse: RunOnce: checking for unresolved payouts: %w", err)
 	}
-	e.setUnresolvedGauge(algo, network, len(unresolved))
+	e.setUnresolvedGauge(algo, network, currency, len(unresolved))
 	if len(unresolved) > 0 {
 		result.Halted = 1
 		result.Unresolved = len(unresolved)
@@ -639,8 +639,8 @@ func (e *Engine) RunOnce(ctx context.Context, algo, network, currency string) (R
 		result.TotalFees += fee
 		e.observeBatch(algo, network, metrics.DisbursementResultSent)
 		if e.cfg.Metrics != nil {
-			e.cfg.Metrics.DisbursementAmountSentTotal.WithLabelValues(algo, network).Add(float64(sent))
-			e.cfg.Metrics.DisbursementFeeTotal.WithLabelValues(algo, network).Add(float64(fee))
+			e.cfg.Metrics.DisbursementAmountSentTotal.WithLabelValues(algo, network, currency).Add(float64(sent))
+			e.cfg.Metrics.DisbursementFeeTotal.WithLabelValues(algo, network, currency).Add(float64(fee))
 		}
 	}
 	return result, nil
@@ -660,19 +660,19 @@ func (e *Engine) observeHalt(algo, network, reason string) {
 	e.cfg.Metrics.DisbursementHaltsTotal.WithLabelValues(algo, network, reason).Inc()
 }
 
-func (e *Engine) observeAmbiguous(algo, network, cause string) {
+func (e *Engine) observeAmbiguous(algo, network, currency, cause string) {
 	if e.cfg.Metrics == nil {
 		return
 	}
 	e.cfg.Metrics.DisbursementAmbiguousPayoutsTotal.WithLabelValues(algo, network, cause).Inc()
-	e.cfg.Metrics.DisbursementUnresolvedPayouts.WithLabelValues(algo, network).Inc()
+	e.cfg.Metrics.DisbursementUnresolvedPayouts.WithLabelValues(algo, network, currency).Inc()
 }
 
-func (e *Engine) setUnresolvedGauge(algo, network string, n int) {
+func (e *Engine) setUnresolvedGauge(algo, network, currency string, n int) {
 	if e.cfg.Metrics == nil {
 		return
 	}
-	e.cfg.Metrics.DisbursementUnresolvedPayouts.WithLabelValues(algo, network).Set(float64(n))
+	e.cfg.Metrics.DisbursementUnresolvedPayouts.WithLabelValues(algo, network, currency).Set(float64(n))
 }
 
 // buildBatches groups payable rows into real-Transfer-call-sized
@@ -822,7 +822,7 @@ func (e *Engine) runBatch(ctx context.Context, algo, network, currency string, b
 			e.logf("disburse: %s/%s/%s: payout %d: CRITICAL: transfer outcome is ambiguous (%v) AND marking it AMBIGUOUS failed (%v) — the row stays PENDING, which still blocks disbursement for this algo/network/currency; resolve it manually",
 				algo, network, currency, payoutID, transferErr, markErr)
 		}
-		e.observeAmbiguous(algo, network, metrics.AmbiguousCauseTransfer)
+		e.observeAmbiguous(algo, network, currency, metrics.AmbiguousCauseTransfer)
 		e.logf("disburse: %s/%s/%s: payout %d: AMBIGUOUS: %d destination(s), %d atomic units: %v — balances for this payout are frozen and disbursement for %s/%s/%s is halted until `backend payout resolve-sent`/`resolve-not-sent` is run for payout %d",
 			algo, network, currency, payoutID, len(batch), total, transferErr, algo, network, currency, payoutID)
 		return 0, 0, fmt.Errorf("transfer (payout %d): %w: %w", payoutID, errAmbiguous, transferErr)
@@ -842,7 +842,7 @@ func (e *Engine) runBatch(ctx context.Context, algo, network, currency string, b
 			e.logf("disburse: %s/%s/%s: payout %d: CRITICAL: transfer succeeded (tx_hash=%s) but BOTH recording it (%v) and marking it AMBIGUOUS (%v) failed — the row stays PENDING, which still blocks disbursement for this algo/network/currency; resolve it manually with tx_hash=%s",
 				algo, network, currency, payoutID, result.TxHash, err, markErr, result.TxHash)
 		}
-		e.observeAmbiguous(algo, network, metrics.AmbiguousCauseBookkeeping)
+		e.observeAmbiguous(algo, network, currency, metrics.AmbiguousCauseBookkeeping)
 		e.logf("disburse: %s/%s/%s: payout %d: AMBIGUOUS: real transfer tx_hash=%s SUCCEEDED but bookkeeping failed (%v) — coin has moved, balances are NOT debited and are frozen; resolve with `backend payout resolve-sent -id=%d -tx-hash=%s`",
 			algo, network, currency, payoutID, result.TxHash, err, payoutID, result.TxHash)
 		return 0, 0, fmt.Errorf("transfer succeeded (payout %d tx_hash=%s amount=%d fee=%d) but recording it failed: %w: %w",
@@ -882,7 +882,7 @@ func (e *Engine) CheckTargets(ctx context.Context, targets []Target) (safe []Tar
 		if uErr != nil {
 			return nil, nil, fmt.Errorf("disburse: CheckTargets: %s/%s/%s: checking for unresolved payouts: %w", t.Algo, t.Network, t.Currency, uErr)
 		}
-		e.setUnresolvedGauge(t.Algo, t.Network, len(unresolved))
+		e.setUnresolvedGauge(t.Algo, t.Network, t.Currency, len(unresolved))
 		if len(unresolved) == 0 {
 			safe = append(safe, t)
 			continue

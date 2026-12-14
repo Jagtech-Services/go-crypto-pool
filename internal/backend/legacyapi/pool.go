@@ -3,6 +3,7 @@ package legacyapi
 import (
 	"net/http"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/networkapi"
 )
 
@@ -111,13 +112,13 @@ func (h *Handler) legacyPoolList(r *http.Request, algo, network string) []string
 }
 
 // lastPayment builds GET /pool/stats' "last_payment" field: the most
-// recent real, SENT payouts row for (algo, network) (via the
+// recent real, SENT payouts row for (algo, network, currency) (via the
 // additive PayoutsRepository.ListPayouts, sourced identically to
 // GET /pool/payments below), reshaped down to a small object, or the
 // bare integer 0 when no payout has ever been sent — matching
 // legacy's own "0-or-object" contract exactly.
-func (h *Handler) lastPayment(r *http.Request, algo, network string) any {
-	rows, _, err := h.payouts.ListPayouts(r.Context(), algo, network, nil, 1, 0)
+func (h *Handler) lastPayment(r *http.Request, algo, network, ticker string) any {
+	rows, _, err := h.payouts.ListPayouts(r.Context(), algo, network, ticker, nil, nil, 1, 0)
 	if err != nil || len(rows) == 0 {
 		return 0
 	}
@@ -126,8 +127,11 @@ func (h *Handler) lastPayment(r *http.Request, algo, network string) any {
 
 // handlePoolStats implements GET /pool/stats.
 func (h *Handler) handlePoolStats(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	algo := resolveAlgo(q.Get("algo"))
+	q, algo, ticker, err := parsePayoutQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	network := h.resolveNetwork(q.Get("network"))
 
 	stats, err := h.buildPoolStatistics(r, algo, network)
@@ -139,7 +143,7 @@ func (h *Handler) handlePoolStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pool_list":       h.legacyPoolList(r, algo, network),
 		"pool_statistics": stats,
-		"last_payment":    h.lastPayment(r, algo, network),
+		"last_payment":    h.lastPayment(r, algo, network, ticker),
 	})
 }
 
@@ -197,6 +201,7 @@ type blockResponseRow struct {
 	Valid      bool   `json:"valid"`
 	Unlocked   bool   `json:"unlocked"`
 	Value      *int64 `json:"value"`
+	Currency   string `json:"currency"`
 	PoolType   string `json:"pool_type"`
 }
 
@@ -210,6 +215,7 @@ func legacyBlockRow(b BlockRecord) blockResponseRow {
 		Valid:      b.Valid,
 		Unlocked:   b.Unlocked,
 		Value:      b.Value,
+		Currency:   currency.ForBlock(b.Algo, b.MergeMineChain),
 		PoolType:   b.PoolType,
 	}
 }
@@ -233,6 +239,9 @@ func (h *Handler) listBlocksResponse(w http.ResponseWriter, r *http.Request, poo
 
 	out := make([]blockResponseRow, 0, len(rows))
 	for _, b := range rows {
+		if b.Algo == "" {
+			b.Algo = algo
+		}
 		out = append(out, legacyBlockRow(b))
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -257,15 +266,19 @@ func (h *Handler) handlePoolBlocksByType(w http.ResponseWriter, r *http.Request)
 // for the mixins/payees/pool_type gaps this deliberately documents
 // rather than papers over.
 type paymentResponseRow struct {
-	ID     int64  `json:"id"`
-	Hash   string `json:"hash"`
-	Mixins int    `json:"mixins"`
-	Payees int    `json:"payees"`
-	Fee    int64  `json:"fee"`
-	Value  int64  `json:"value"`
-	TS     int64  `json:"ts"`
+	ID       int64  `json:"id"`
+	Currency string `json:"currency"`
+	Hash     string `json:"hash"`
+	Mixins   int    `json:"mixins"`
+	Payees   int    `json:"payees"`
+	Fee      int64  `json:"fee"`
+	Value    int64  `json:"value"`
+	TS       int64  `json:"ts"`
 }
 
+// Value and fee describe the entire sent batch, even on miner routes.
+// An address or payment ID selects the batch. The ledger does not store
+// a historical per-recipient amount on this row.
 func legacyPaymentRow(p PayoutRecord) paymentResponseRow {
 	var hash string
 	if p.TxHash != nil {
@@ -280,19 +293,23 @@ func legacyPaymentRow(p PayoutRecord) paymentResponseRow {
 		ts = p.CompletedAt.Unix()
 	}
 	return paymentResponseRow{
-		ID:     p.ID,
-		Hash:   hash,
-		Mixins: 0, // gap: no ring-size/mixin column exists in this schema's payouts table
-		Payees: len(p.BalanceIDs),
-		Fee:    fee,
-		Value:  p.Amount,
-		TS:     ts,
+		ID:       p.ID,
+		Currency: p.Currency,
+		Hash:     hash,
+		Mixins:   0, // gap: no ring-size/mixin column exists in this schema's payouts table
+		Payees:   len(p.BalanceIDs),
+		Fee:      fee,
+		Value:    p.Amount,
+		TS:       ts,
 	}
 }
 
-func (h *Handler) listPaymentsResponse(w http.ResponseWriter, r *http.Request, paymentAddress *string) {
-	q := r.URL.Query()
-	algo := resolveAlgo(q.Get("algo"))
+func (h *Handler) listPaymentsResponse(w http.ResponseWriter, r *http.Request, paymentAddress, paymentID *string) {
+	q, algo, ticker, err := parsePayoutQuery(r.URL.RawQuery)
+	if err != nil {
+		writeJSONErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	network := h.resolveNetwork(q.Get("network"))
 
 	limit, offset, err := parseLegacyLimitPage(q)
@@ -301,7 +318,7 @@ func (h *Handler) listPaymentsResponse(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 
-	rows, _, err := h.payouts.ListPayouts(r.Context(), algo, network, paymentAddress, limit, offset)
+	rows, _, err := h.payouts.ListPayouts(r.Context(), algo, network, ticker, paymentAddress, paymentID, limit, offset)
 	if err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, "query failed")
 		return
@@ -316,7 +333,7 @@ func (h *Handler) listPaymentsResponse(w http.ResponseWriter, r *http.Request, p
 
 // handlePoolPayments implements GET /pool/payments.
 func (h *Handler) handlePoolPayments(w http.ResponseWriter, r *http.Request) {
-	h.listPaymentsResponse(w, r, nil)
+	h.listPaymentsResponse(w, r, nil, nil)
 }
 
 // handlePoolPaymentsByType implements GET /pool/payments/:pool_type.
@@ -325,11 +342,11 @@ func (h *Handler) handlePoolPayments(w http.ResponseWriter, r *http.Request) {
 // package's doc comment: `payouts` has no pool_type column to filter
 // against in this schema.
 func (h *Handler) handlePoolPaymentsByType(w http.ResponseWriter, r *http.Request) {
-	h.listPaymentsResponse(w, r, nil)
+	h.listPaymentsResponse(w, r, nil, nil)
 }
 
 // handleMinerPayments implements GET /miner/:address/payments.
 func (h *Handler) handleMinerPayments(w http.ResponseWriter, r *http.Request) {
-	address, _ := splitLegacyAddress(r.PathValue("address"))
-	h.listPaymentsResponse(w, r, &address)
+	address, paymentID := splitLegacyAddress(r.PathValue("address"))
+	h.listPaymentsResponse(w, r, &address, paymentID)
 }

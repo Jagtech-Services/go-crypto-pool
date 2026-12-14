@@ -602,30 +602,23 @@ func (r *Repository) PayableBalances(ctx context.Context, algo, network, currenc
 	return out, nil
 }
 
-// PendingBalanceTotal is one (algo, network)'s outstanding
-// pending_balance total — the real-schema source for
-// cmd/backend's pending-balance poller (see metrics.Metrics.
-// PendingBalanceOutstanding's doc comment, PROD_HARDENING_REVIEW.md
-// finding #19).
+// PendingBalanceTotal reports outstanding atomic units for one currency.
 type PendingBalanceTotal struct {
-	Algo    string
-	Network string
-	Total   int64
+	Algo     string
+	Network  string
+	Currency string
+	Total    int64
 }
 
-// PendingBalanceTotals returns the sum of every positive
-// `balance.pending_balance` row, grouped by (algo, network) — an
-// (algo, network) pair with no rows at all (or whose rows are all
-// exactly zero) is simply absent from the result, not returned as a
-// zero-value row; the caller (cmd/backend's poller) is responsible
-// for deciding how to represent "no outstanding balance" on the
-// corresponding Prometheus gauge.
+// PendingBalanceTotals groups positive balances by algorithm, network and
+// currency. An empty group yields no row. Callers maintaining gauges must
+// clear any previously reported group that is now absent.
 func (r *Repository) PendingBalanceTotals(ctx context.Context) ([]PendingBalanceTotal, error) {
 	const stmt = `
-		SELECT algo, network, SUM(pending_balance)
+		SELECT algo, network, currency, SUM(pending_balance)
 		FROM balance
 		WHERE pending_balance > 0
-		GROUP BY algo, network`
+		GROUP BY algo, network, currency`
 	rows, err := r.pool.Query(ctx, stmt)
 	if err != nil {
 		return nil, fmt.Errorf("db: querying pending balance totals: %w", err)
@@ -635,7 +628,7 @@ func (r *Repository) PendingBalanceTotals(ctx context.Context) ([]PendingBalance
 	var out []PendingBalanceTotal
 	for rows.Next() {
 		var t PendingBalanceTotal
-		if err := rows.Scan(&t.Algo, &t.Network, &t.Total); err != nil {
+		if err := rows.Scan(&t.Algo, &t.Network, &t.Currency, &t.Total); err != nil {
 			return nil, fmt.Errorf("db: scanning pending balance total row: %w", err)
 		}
 		out = append(out, t)

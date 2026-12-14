@@ -133,9 +133,9 @@ const (
 // POST /user/forcePayment write (internal/backend/authapi) actually
 // flagged a real `balance` row's force_payout column, or failed (most
 // commonly: no matching balance row for that address/algo/network).
-// Per PROD_HARDENING_REVIEW.md finding #19, every force-payout write
-// moves real money ahead of a miner's normal payout schedule and is
-// worth its own always-on counter regardless of outcome.
+// Per PROD_HARDENING_REVIEW.md finding #19, track each request for
+// early payment. A successful write flags a balance. The wallet
+// loop handles any actual transfer separately.
 const (
 	ForcePayoutResultSuccess = "success"
 	ForcePayoutResultFailure = "failure"
@@ -269,10 +269,8 @@ type Metrics struct {
 	// unlocker), labeled by algo, pool_type, and result (success/
 	// error — see PayoutResult* above).
 	PayoutCyclesTotal *prometheus.CounterVec
-	// PayoutAmountCreditedTotal is the running total of atomic units
-	// credited to miner balances by successful payout cycles,
-	// labeled by algo and network. Cumulative — a Counter, not the
-	// current balance table state.
+	// PayoutAmountCreditedTotal counts atomic units credited on successful
+	// payout cycles, by algo, network and currency.
 	PayoutAmountCreditedTotal *prometheus.CounterVec
 	// PayoutCycleDuration observes wall-clock time for one payout
 	// calculation cycle, labeled by algo and pool_type.
@@ -283,15 +281,11 @@ type Metrics struct {
 	// algo, network, and result (sent/failed/skipped — see
 	// DisbursementResult* above).
 	DisbursementBatchesTotal *prometheus.CounterVec
-	// DisbursementAmountSentTotal is the running total of atomic
-	// units actually sent on-chain by successful disbursement
-	// batches, labeled by algo and network. Cumulative — mirrors
-	// PayoutAmountCreditedTotal's role on the credit side.
+	// DisbursementAmountSentTotal counts atomic units sent on-chain in
+	// successful disbursements, by algo, network and currency.
 	DisbursementAmountSentTotal *prometheus.CounterVec
-	// DisbursementFeeTotal is the running total of real on-chain
-	// network fees paid by successful disbursement batches, labeled
-	// by algo and network — the hot wallet's own cost of paying
-	// out, never deducted from any miner's balance.
+	// DisbursementFeeTotal counts the network fees paid by the wallet
+	// for successful disbursements, by algo, network and currency.
 	DisbursementFeeTotal *prometheus.CounterVec
 	// DisbursementCycleDuration observes wall-clock time for one
 	// full disbursement cycle (RunOnce: balance query + every
@@ -319,22 +313,10 @@ type Metrics struct {
 	// this been stuck" directly queryable) and once per (algo,
 	// network) blocked by cmd/backend's startup check.
 	DisbursementHaltsTotal *prometheus.CounterVec
-	// DisbursementUnresolvedPayouts is the current number of
-	// unresolved (PENDING or AMBIGUOUS) `payouts` rows for an (algo,
-	// network) — a Gauge, i.e. live state, not a cumulative count.
-	// Zero is the only healthy value; anything above zero means
-	// disbursement for that pair is halted until an operator
-	// resolves the rows (`backend payout list-unresolved`, then
-	// `backend payout resolve-sent` / `resolve-not-sent`).
-	//
-	// Freshness note, deliberate: this is refreshed by every
-	// disbursement cycle for pairs whose loop is running, and set
-	// once at startup for pairs cmd/backend's startup check REFUSED
-	// to start a loop for. For those blocked pairs the value stays
-	// put until the process is restarted — which is correct, since
-	// the loop itself also stays halted until then: a persistent
-	// non-zero reading is exactly the "this pair is stuck and needs
-	// a human" signal wanted, not a stale artifact.
+	// DisbursementUnresolvedPayouts counts unresolved PENDING or
+	// AMBIGUOUS rows per algorithm, network and currency. A nonzero
+	// value blocks the target. Running targets refresh each cycle.
+	// Targets blocked at startup retain their sample until restart.
 	DisbursementUnresolvedPayouts *prometheus.GaugeVec
 
 	// WalletBalance is the hot wallet's real, currently-reported
@@ -429,11 +411,8 @@ type Metrics struct {
 
 	// ForcePayoutWritesTotal counts every POST /user/forcePayment
 	// write (internal/backend/authapi), by algo, network, and result
-	// (success/failure — see ForcePayoutResult* above). Per the
-	// audit (PROD_HARDENING_REVIEW.md finding #19), every
-	// force-payout write moves real money ahead of a miner's normal
-	// payout schedule and is worth its own always-on counter
-	// regardless of outcome.
+	// (success/failure — see ForcePayoutResult* above). This measures
+	// requests for early payment separately from actual transfers.
 	ForcePayoutWritesTotal *prometheus.CounterVec
 
 	// AddressMapWritesTotal counts every POST /api/v1/address-map
@@ -447,15 +426,8 @@ type Metrics struct {
 	// succeeded in overwriting) an existing XMR->Tari mapping.
 	AddressMapWritesTotal *prometheus.CounterVec
 
-	// PendingBalanceOutstanding is the current sum of every positive
-	// `balance.pending_balance` row, by algo and network — a Gauge,
-	// i.e. live state, refreshed periodically by cmd/backend's own
-	// pending-balance poller (see runPendingBalancePoller). Per
-	// PROD_HARDENING_REVIEW.md finding #19: existing coverage tracks
-	// payout/disburse/unlocker/wallet-balance activity, but nothing
-	// previously reported the OUTSTANDING liability itself -- how
-	// much this pool currently owes its miners in total, regardless
-	// of whether any payout/disbursement cycle has run recently.
+	// PendingBalanceOutstanding is the sum of positive pending balances
+	// by algo, network and currency, refreshed by the backend poller.
 	PendingBalanceOutstanding *prometheus.GaugeVec
 
 	// HashHistoryPollErrorsTotal counts every failed step (pool-type
@@ -566,8 +538,8 @@ func New(version string) *Metrics {
 
 	m.PayoutAmountCreditedTotal = registerCounterVec(reg, prometheus.CounterOpts{
 		Name: "payout_amount_credited_total",
-		Help: "Cumulative atomic units credited to miner balances by successful payout cycles, by algo and network.",
-	}, []string{"algo", "network"})
+		Help: "Cumulative atomic units credited to miner balances by successful payout cycles, by algo, network and currency.",
+	}, []string{"algo", "network", "currency"})
 
 	m.PayoutCycleDuration = registerHistogramVec(reg, prometheus.HistogramOpts{
 		Name:    "payout_cycle_duration_seconds",
@@ -582,13 +554,13 @@ func New(version string) *Metrics {
 
 	m.DisbursementAmountSentTotal = registerCounterVec(reg, prometheus.CounterOpts{
 		Name: "disbursement_amount_sent_total",
-		Help: "Cumulative atomic units actually sent on-chain by successful disbursement batches, by algo and network.",
-	}, []string{"algo", "network"})
+		Help: "Cumulative atomic units sent on-chain by successful disbursements, by algo, network and currency.",
+	}, []string{"algo", "network", "currency"})
 
 	m.DisbursementFeeTotal = registerCounterVec(reg, prometheus.CounterOpts{
 		Name: "disbursement_fee_total",
-		Help: "Cumulative real on-chain network fees paid by successful disbursement batches (hot wallet cost, never deducted from miner balances), by algo and network.",
-	}, []string{"algo", "network"})
+		Help: "Cumulative network fees paid by the wallet in atomic units, by algo, network and currency.",
+	}, []string{"algo", "network", "currency"})
 
 	m.DisbursementCycleDuration = registerHistogramVec(reg, prometheus.HistogramOpts{
 		Name:    "disbursement_cycle_duration_seconds",
@@ -608,8 +580,8 @@ func New(version string) *Metrics {
 
 	m.DisbursementUnresolvedPayouts = registerGaugeVec(reg, prometheus.GaugeOpts{
 		Name: "disbursement_unresolved_payouts",
-		Help: "Current number of unresolved (PENDING or AMBIGUOUS) payouts rows blocking disbursement, by algo and network. Zero is the only healthy value.",
-	}, []string{"algo", "network"})
+		Help: "Current number of unresolved payouts blocking disbursement, by algo, network and currency. Zero is the only healthy value.",
+	}, []string{"algo", "network", "currency"})
 
 	m.WalletBalance = registerGaugeVec(reg, prometheus.GaugeOpts{
 		Name: "wallet_balance_atomic",
@@ -670,7 +642,7 @@ func New(version string) *Metrics {
 
 	m.ForcePayoutWritesTotal = registerCounterVec(reg, prometheus.CounterOpts{
 		Name: "force_payout_writes_total",
-		Help: "Total number of POST /user/forcePayment writes, by algo, network, and result (success/failure). Every write moves real money ahead of a miner's normal payout schedule.",
+		Help: "Total number of POST /user/forcePayment writes, by algo, network, and result (success/failure). A success records a request for early payment.",
 	}, []string{"algo", "network", "result"})
 
 	m.AddressMapWritesTotal = registerCounterVec(reg, prometheus.CounterOpts{
@@ -680,8 +652,8 @@ func New(version string) *Metrics {
 
 	m.PendingBalanceOutstanding = registerGaugeVec(reg, prometheus.GaugeOpts{
 		Name: "pending_balance_outstanding",
-		Help: "Current sum of every positive balance.pending_balance row, by algo and network -- the total this pool currently owes its miners.",
-	}, []string{"algo", "network"})
+		Help: "Outstanding atomic units owed to miners, by algo, network and currency.",
+	}, []string{"algo", "network", "currency"})
 
 	m.HashHistoryPollErrorsTotal = registerCounterVec(reg, prometheus.CounterOpts{
 		Name: "hash_history_poll_errors_total",

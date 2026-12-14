@@ -176,21 +176,11 @@
 //	                         per-coin wallet RPC endpoint, mirroring
 //	                         GCPOOL_MONERO_WALLET_RPC_{USER,PASSWORD}.
 //	                         Both empty means no auth is attempted.
-//	                         GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC,
-//	                         GCPOOL_DISBURSE_MAX_DESTINATIONS_PER_BATCH,
-//	                         GCPOOL_DISBURSE_POLL_INTERVAL,
-//	                         GCPOOL_FORCE_PAYOUT_FEE_ATOMIC, and
-//	                         GCPOOL_WALLET_RPC_TIMEOUT are all SHARED
-//	                         with the Monero engine's identically-named
-//	                         knobs above (and with each other, across
-//	                         every one of the 7 new coins) -- see
-//	                         buildCoinDisburseEngines' doc comment for
-//	                         why a per-coin override of any of these
-//	                         was deliberately not added: there is no
-//	                         known coin-specific reason (fee-per-KB,
-//	                         batch limit, or wallet-rpc auth quirk)
-//	                         to need one, and this dispatch does not
-//	                         invent one speculatively.
+//	GCPOOL_<TICKER>_DISBURSE_MIN_PAYOUT_ATOMIC,
+//	GCPOOL_<TICKER>_FORCE_PAYOUT_FEE_ATOMIC
+//	                         Optional nonnegative overrides in the
+//	                         named currency's atomic units. Omitted
+//	                         values inherit the global settings.
 //	GCPOOL_WALLET_RPC_TIMEOUT (optional) timeout for real wallet RPC
 //	                         calls -- the monero-wallet-rpc HTTP
 //	                         client's timeout, and the bound on
@@ -257,6 +247,7 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/api"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/authapi"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/chain"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/currency"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/db"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/disburse"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/leafflagsapi"
@@ -503,6 +494,7 @@ type config struct {
 	disburseMaxDestinationsPerBatch int
 	disbursePollInterval            time.Duration
 	forcePayoutFeeAtomic            int64
+	payoutAmounts                   map[string]currency.PayoutAmounts
 
 	tariWalletGRPCAddr   string
 	tariWalletFeePerGram uint64
@@ -638,8 +630,8 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.moneroWalletRPCUser, "monero-wallet-rpc-user", envOr("GCPOOL_MONERO_WALLET_RPC_USER", ""), "HTTP Digest auth username matching whatever --rpc-login the real monero-wallet-rpc process was started with. Env: GCPOOL_MONERO_WALLET_RPC_USER")
 	flag.StringVar(&cfg.moneroWalletRPCPassword, "monero-wallet-rpc-password", envOr("GCPOOL_MONERO_WALLET_RPC_PASSWORD", ""), "HTTP Digest auth password matching -monero-wallet-rpc-user above. Env: GCPOOL_MONERO_WALLET_RPC_PASSWORD")
 	flag.DurationVar(&cfg.walletRPCTimeout, "wallet-rpc-timeout", checkedDuration("GCPOOL_WALLET_RPC_TIMEOUT", defaultWalletRPCTimeout), "timeout for real wallet RPC calls (monero-wallet-rpc HTTP client; Tari's read-only wallet GRPC lookups). Must be long enough that a slow-but-successful transfer isn't abandoned mid-flight -- an over-tight value turns a real payout into an AMBIGUOUS payout that HALTS disbursement until an operator resolves it by hand. Env: GCPOOL_WALLET_RPC_TIMEOUT")
-	flag.Int64Var(&cfg.disburseMinPayoutAtomic, "disburse-min-payout-atomic", checkedInt64("GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC", 0), "minimum pending_balance (atomic units) required before a miner is paid out at all. Shared by both the Monero and Tari disbursement engines. Env: GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC")
-	flag.Int64Var(&cfg.forcePayoutFeeAtomic, "force-payout-fee-atomic", checkedInt64("GCPOOL_FORCE_PAYOUT_FEE_ATOMIC", 0), "flat atomic-unit fee charged against every force_payout=TRUE balance row paid out this cycle (see POST /user/forcePayment), deducted from the miner's payout and credited to pool revenue. Shared by both the Monero and Tari disbursement engines. 0 (default) means no extra fee. Env: GCPOOL_FORCE_PAYOUT_FEE_ATOMIC")
+	flag.Int64Var(&cfg.disburseMinPayoutAtomic, "disburse-min-payout-atomic", checkedInt64("GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC", 0), "minimum pending_balance (atomic units) required before a miner is paid out at all. Global default. Override per currency with GCPOOL_<TICKER>_DISBURSE_MIN_PAYOUT_ATOMIC. Env: GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC")
+	flag.Int64Var(&cfg.forcePayoutFeeAtomic, "force-payout-fee-atomic", checkedInt64("GCPOOL_FORCE_PAYOUT_FEE_ATOMIC", 0), "flat atomic-unit fee charged against every force_payout=TRUE balance row paid out this cycle (see POST /user/forcePayment), deducted from the miner's payout and credited to pool revenue. Global default 0. Override per currency with GCPOOL_<TICKER>_FORCE_PAYOUT_FEE_ATOMIC. Env: GCPOOL_FORCE_PAYOUT_FEE_ATOMIC")
 	flag.IntVar(&cfg.disburseMaxDestinationsPerBatch, "disburse-max-destinations-per-batch", envOrInt("GCPOOL_DISBURSE_MAX_DESTINATIONS_PER_BATCH", defaultDisburseMaxDestinationsPerBatch), "cap on destinations per real Transfer call, for the Monero disbursement engine only (the Tari engine hardcodes 1, see buildTariDisburseEngine's doc comment). Env: GCPOOL_DISBURSE_MAX_DESTINATIONS_PER_BATCH")
 	flag.DurationVar(&cfg.disbursePollInterval, "disburse-poll-interval", envOrDuration("GCPOOL_DISBURSE_POLL_INTERVAL", defaultDisbursePollInterval), "how often the disbursement engine(s) run a cycle. Shared by both the Monero and Tari disbursement engines. Env: GCPOOL_DISBURSE_POLL_INTERVAL")
 
@@ -674,6 +666,9 @@ func loadConfig() (config, error) {
 	}
 
 	if err := applyConfigFile(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := cfg.loadPayoutAmounts(); err != nil {
 		return cfg, err
 	}
 
@@ -1052,6 +1047,7 @@ func (a statsRepositoryAdapter) MinerBalances(ctx context.Context, paymentAddres
 	out := make([]statsapi.BalanceRecord, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, statsapi.BalanceRecord{
+			Currency:       r.Currency,
 			Algo:           r.Algo,
 			Network:        r.Network,
 			PaymentAddress: r.PaymentAddress,
@@ -1273,8 +1269,8 @@ func (a authRepositoryAdapter) UpdateUserThreshold(ctx context.Context, username
 	return err
 }
 
-func (a authRepositoryAdapter) SetForcePayout(ctx context.Context, algo, network, paymentAddress string, paymentID *string) error {
-	err := a.repo.SetForcePayout(ctx, algo, network, paymentAddress, paymentID)
+func (a authRepositoryAdapter) SetForcePayout(ctx context.Context, algo, network, ticker, paymentAddress string, paymentID *string) error {
+	err := a.repo.SetForcePayout(ctx, algo, network, ticker, paymentAddress, paymentID)
 	if err != nil && errors.Is(err, db.ErrBalanceNotFound) {
 		return authapi.ErrBalanceNotFound
 	}
@@ -1434,17 +1430,18 @@ func (a legacyBlocksRepositoryAdapter) ListBlocks(ctx context.Context, algo, net
 	out := make([]legacyapi.BlockRecord, 0, len(rows))
 	for _, b := range rows {
 		out = append(out, legacyapi.BlockRecord{
-			Algo:       b.Algo,
-			Network:    b.Network,
-			PoolType:   b.PoolType,
-			Hash:       b.Hash,
-			Height:     b.Height,
-			Difficulty: b.Difficulty,
-			Shares:     b.Shares,
-			Timestamp:  b.Timestamp,
-			Unlocked:   b.Unlocked,
-			Valid:      b.Valid,
-			Value:      b.Value,
+			MergeMineChain: b.MergeMineChain,
+			Algo:           b.Algo,
+			Network:        b.Network,
+			PoolType:       b.PoolType,
+			Hash:           b.Hash,
+			Height:         b.Height,
+			Difficulty:     b.Difficulty,
+			Shares:         b.Shares,
+			Timestamp:      b.Timestamp,
+			Unlocked:       b.Unlocked,
+			Valid:          b.Valid,
+			Value:          b.Value,
 		})
 	}
 	return out, nil
@@ -1460,14 +1457,15 @@ type legacyPayoutsRepositoryAdapter struct {
 	repo *db.Repository
 }
 
-func (a legacyPayoutsRepositoryAdapter) ListPayouts(ctx context.Context, algo, network string, paymentAddress *string, limit, offset int) ([]legacyapi.PayoutRecord, int64, error) {
-	rows, total, err := a.repo.ListPayouts(ctx, algo, network, paymentAddress, limit, offset)
+func (a legacyPayoutsRepositoryAdapter) ListPayouts(ctx context.Context, algo, network, ticker string, paymentAddress, paymentID *string, limit, offset int) ([]legacyapi.PayoutRecord, int64, error) {
+	rows, total, err := a.repo.ListPayouts(ctx, algo, network, ticker, paymentAddress, paymentID, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
 	out := make([]legacyapi.PayoutRecord, 0, len(rows))
 	for _, p := range rows {
 		out = append(out, legacyapi.PayoutRecord{
+			Currency:    p.Currency,
 			ID:          p.ID,
 			Status:      p.Status,
 			BalanceIDs:  p.BalanceIDs,
@@ -1607,6 +1605,7 @@ func (a payoutRepositoryAdapter) ApplyBlockPayout(ctx context.Context, run payou
 		return payout.BlockPayoutOutcome{}, err
 	}
 	return payout.BlockPayoutOutcome{
+		Currency:       out.Currency,
 		AlreadyApplied: out.AlreadyApplied,
 		TotalPaid:      out.TotalPaid,
 		Credited:       out.Credited,
@@ -2178,10 +2177,9 @@ const (
 // configured a wallet RPC endpoint yet still gets correct payout
 // CALCULATION (crediting pending_balance, via buildPayoutCalculator
 // above), it simply never auto-disburses those balances on-chain).
-// Disbursement is Monero-only today — internal/backend/wallet has no
-// Tari-family WalletClient implementation yet, mirroring
-// GCPOOL_MONERO_RPC_ADDR's coin-specific scope on the chain-
-// verification side.
+// This engine serves the RXM primary leg. Both the minimum and force
+// fee use XMR overrides when present. The separate Tari engine serves
+// native Tari algorithms only.
 //
 //	GCPOOL_MONERO_WALLET_RPC_ADDR     (required to enable disbursement)
 //	                                  base URL of a real monero-wallet-rpc
@@ -2232,11 +2230,12 @@ func buildDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics, de
 	}
 	walletClient = wallet.NewMoneroWalletRPC(cfg.moneroWalletRPCAddr, opts...)
 
+	amounts := cfg.amountsFor("XMR")
 	dcfg := disburse.Config{
 		Wallet:                  walletClient,
 		MaxDestinationsPerBatch: cfg.disburseMaxDestinationsPerBatch,
-		MinPayoutAtomic:         cfg.disburseMinPayoutAtomic,
-		ForcePayoutFeeAtomic:    cfg.forcePayoutFeeAtomic,
+		MinPayoutAtomic:         amounts.Minimum,
+		ForcePayoutFeeAtomic:    amounts.ForceFee,
 		Metrics:                 m,
 		Debug:                   debug,
 	}
@@ -2274,15 +2273,8 @@ func buildDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics, de
 //	                                  default is (see that package).
 //	GCPOOL_DISBURSE_MIN_PAYOUT_ATOMIC,
 //	GCPOOL_DISBURSE_POLL_INTERVAL,
-//	GCPOOL_FORCE_PAYOUT_FEE_ATOMIC    shared with the Monero engine's
-//	                                  identically-named env vars (see
-//	                                  buildDisburseEngine) — both
-//	                                  engines read the same values,
-//	                                  since there is no real reason a
-//	                                  deployment would want a
-//	                                  different minimum payout, poll
-//	                                  cadence, or force-payout fee per
-//	                                  coin.
+//	GCPOOL_FORCE_PAYOUT_FEE_ATOMIC    global defaults. The XTM minimum
+//	                                  and fee overrides take priority.
 //	GCPOOL_WALLET_RPC_TIMEOUT         shared with the Monero engine,
 //	                                  but applied only to Tari's
 //	                                  READ-ONLY wallet GRPC lookups
@@ -2317,14 +2309,15 @@ func buildTariDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics
 	}
 	walletClient = tariWalletClient
 
+	amounts := cfg.amountsFor("XTM")
 	dcfg := disburse.Config{
 		Wallet: walletClient,
 		// Hardcoded, not env-var-configurable -- see this function's
 		// own doc comment for why 1 is the only safe value for Tari
 		// today.
 		MaxDestinationsPerBatch: 1,
-		MinPayoutAtomic:         cfg.disburseMinPayoutAtomic,
-		ForcePayoutFeeAtomic:    cfg.forcePayoutFeeAtomic,
+		MinPayoutAtomic:         amounts.Minimum,
+		ForcePayoutFeeAtomic:    amounts.ForceFee,
 		Metrics:                 m,
 		Debug:                   debug,
 	}
@@ -2367,20 +2360,8 @@ func buildTariDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics
 //	                                 mirroring
 //	                                 GCPOOL_MONERO_WALLET_RPC_{USER,PASSWORD}.
 //
-// Every other Config knob -- MinPayoutAtomic, MaxDestinationsPerBatch,
-// ForcePayoutFeeAtomic, the poll interval, and the wallet RPC timeout
-// -- is DELIBERATELY shared across every coin built here AND with the
-// existing Monero engine (cfg.disburseMinPayoutAtomic/
-// cfg.disburseMaxDestinationsPerBatch/cfg.forcePayoutFeeAtomic/
-// cfg.disbursePollInterval/cfg.walletRPCTimeout), exactly like
-// buildTariDisburseEngine already shares those same fields with
-// buildDisburseEngine today. No per-coin override of any of these
-// exists: this dispatch does not invent a coin-specific fee-per-KB,
-// batch limit, or wallet-rpc auth quirk it cannot verify (see
-// payoutbrief.md's explicit "out of scope" list) -- if a real
-// deployment of one of these coins genuinely needs one, that is a
-// real, separate follow-up once that coin's actual wallet-rpc
-// behavior is observed, not something to guess here.
+// Each engine resolves its minimum and force fee by settlement currency.
+// Batch limits, poll interval and wallet RPC timeout remain shared.
 //
 // MaxDestinationsPerBatch is NOT hardcoded to 1 the way
 // buildTariDisburseEngine's is: that constraint is specific to
@@ -2434,11 +2415,12 @@ func buildCoinDisburseEngines(cfg config, repo *db.Repository, m *metrics.Metric
 		}
 		walletClient := wallet.NewMoneroWalletRPC(addr, opts...)
 
+		amounts := cfg.amountsFor(ticker)
 		dcfg := disburse.Config{
 			Wallet:                  walletClient,
 			MaxDestinationsPerBatch: cfg.disburseMaxDestinationsPerBatch,
-			MinPayoutAtomic:         cfg.disburseMinPayoutAtomic,
-			ForcePayoutFeeAtomic:    cfg.forcePayoutFeeAtomic,
+			MinPayoutAtomic:         amounts.Minimum,
+			ForcePayoutFeeAtomic:    amounts.ForceFee,
 			Metrics:                 m,
 			Debug:                   debug,
 		}
@@ -2723,21 +2705,8 @@ func runWalletStatsPoller(ctx context.Context, m *metrics.Metrics, targets []wal
 	}
 }
 
-// runPendingBalancePoller periodically queries repo for the current
-// outstanding pending_balance total per (algo, network) and reports
-// it on m.PendingBalanceOutstanding, until ctx is canceled. See
-// PROD_HARDENING_REVIEW.md finding #19: existing coverage tracks
-// payout/disburse/unlocker/wallet-balance ACTIVITY, but nothing
-// previously reported the outstanding liability itself.
-//
-// Every (algo, network) combination in db.ValidAlgos x db.ValidNetworks
-// is explicitly reset to 0 at the START of every poll, before the
-// real query results are applied on top -- otherwise a pair whose
-// balance later drains to exactly zero would simply stop appearing
-// in db.Repository.PendingBalanceTotals' result set (it only returns
-// rows with a positive sum) and its gauge would be left at a stale
-// non-zero value forever. This mirrors unlocker.observePending's own
-// same-pass-reset rationale for an identical staleness concern.
+// runPendingBalancePoller publishes a separate outstanding amount for each
+// currency. A failed query leaves the last successful sample intact.
 func runPendingBalancePoller(ctx context.Context, repo *db.Repository, m *metrics.Metrics, interval time.Duration) {
 	if interval <= 0 {
 		log.Print("backend: pending-balance poller: interval <= 0, not starting")
@@ -2746,20 +2715,14 @@ func runPendingBalancePoller(ctx context.Context, repo *db.Repository, m *metric
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	samples := newPendingSamples()
 	pollOnce := func() {
-		for _, algo := range db.ValidAlgos {
-			for _, network := range db.ValidNetworks {
-				m.PendingBalanceOutstanding.WithLabelValues(algo, network).Set(0)
-			}
-		}
 		totals, err := repo.PendingBalanceTotals(ctx)
 		if err != nil {
 			log.Printf("backend: pending-balance poller: querying totals: %v", err)
 			return
 		}
-		for _, t := range totals {
-			m.PendingBalanceOutstanding.WithLabelValues(t.Algo, t.Network).Set(float64(t.Total))
-		}
+		samples.observe(m, totals)
 	}
 
 	pollOnce()
@@ -3214,7 +3177,8 @@ func run(cfg config) error {
 		SoloFeePercent:         cfg.payoutSoloFeePercent,
 		DevDonationPercent:     cfg.payoutDonationPercent,
 		PoolDevDonationPercent: cfg.payoutDonationPercent,
-		MinWalletPayoutAtomic:  cfg.disburseMinPayoutAtomic,
+		MinWalletPayoutAtomic:  cfg.amountsFor("XMR").Minimum,
+		PayoutsByCurrency:      cfg.payoutAmounts,
 		MaturityDepth:          cfg.unlockerTariMaturity,
 	})
 

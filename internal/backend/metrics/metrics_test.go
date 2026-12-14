@@ -218,7 +218,7 @@ func TestDisbursementAmbiguityMetrics_RegisterAndRender(t *testing.T) {
 	m.DisbursementAmbiguousPayoutsTotal.WithLabelValues("RXT", "MAINNET", AmbiguousCauseBookkeeping).Inc()
 	m.DisbursementHaltsTotal.WithLabelValues("RXM", "MAINNET", HaltReasonUnresolvedPayouts).Inc()
 	m.DisbursementHaltsTotal.WithLabelValues("RXM", "MAINNET", HaltReasonAmbiguousBatch).Inc()
-	m.DisbursementUnresolvedPayouts.WithLabelValues("RXM", "MAINNET").Set(3)
+	m.DisbursementUnresolvedPayouts.WithLabelValues("RXM", "MAINNET", "XMR").Set(3)
 	// The batch-result label set must include the new "ambiguous"
 	// outcome, kept distinct from "failed" (one is a page-worthy
 	// incident, the other is routine).
@@ -231,7 +231,7 @@ func TestDisbursementAmbiguityMetrics_RegisterAndRender(t *testing.T) {
 		`disbursement_ambiguous_payouts_total{algo="RXT",cause="bookkeeping_error",network="MAINNET"} 1`,
 		`disbursement_halts_total{algo="RXM",network="MAINNET",reason="unresolved_payouts"} 1`,
 		`disbursement_halts_total{algo="RXM",network="MAINNET",reason="ambiguous_batch"} 1`,
-		`disbursement_unresolved_payouts{algo="RXM",network="MAINNET"} 3`,
+		`disbursement_unresolved_payouts{algo="RXM",currency="XMR",network="MAINNET"} 3`,
 		`disbursement_batches_total{algo="RXM",network="MAINNET",result="ambiguous"} 1`,
 	} {
 		if !strings.Contains(body, want) {
@@ -263,4 +263,26 @@ func scrapeMetrics(t *testing.T, m *Metrics) string {
 		}
 	}
 	return sb.String()
+}
+
+func TestMonetaryMetricsReportCurrency(t *testing.T) {
+	m := New("test")
+	m.PendingBalanceOutstanding.WithLabelValues("RXM", "TESTNET", "XTM").Set(12)
+	m.PendingBalanceOutstanding.WithLabelValues("RXM", "TESTNET", "XMR").Set(45)
+	m.PayoutAmountCreditedTotal.WithLabelValues("RXM", "TESTNET", "XTM").Add(70)
+	m.DisbursementAmountSentTotal.WithLabelValues("RXM", "TESTNET", "XTM").Add(58)
+	m.DisbursementFeeTotal.WithLabelValues("RXM", "TESTNET", "XTM").Add(3)
+
+	body := scrapeMetrics(t, m)
+	for _, want := range []string{
+		`pending_balance_outstanding{algo="RXM",currency="XTM",network="TESTNET"} 12`,
+		`pending_balance_outstanding{algo="RXM",currency="XMR",network="TESTNET"} 45`,
+		`payout_amount_credited_total{algo="RXM",currency="XTM",network="TESTNET"} 70`,
+		`disbursement_amount_sent_total{algo="RXM",currency="XTM",network="TESTNET"} 58`,
+		`disbursement_fee_total{algo="RXM",currency="XTM",network="TESTNET"} 3`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("missing monetary metric %q", want)
+		}
+	}
 }
