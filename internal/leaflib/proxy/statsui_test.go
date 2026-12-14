@@ -53,18 +53,6 @@ func TestStatsHTMLHandler_HidesRemoteAddressWhenConfigured(t *testing.T) {
 	}
 }
 
-// TestStatsHTMLHandler_DarkModeAndRefreshControls is the required
-// (per DISPATCH_BRIEF_ADDENDUM_DARKMODE.md's "Testing" section) Go
-// test asserting the rendered HTML still contains the expected
-// structural pieces for the dark-mode toggle + adjustable
-// auto-refresh feature: the old hardcoded <meta http-equiv="refresh">
-// tag is gone, the new <select> refresh control and theme-toggle
-// button are present, and the page still renders without error for
-// both an empty and a populated Stats(). The interactive JS behavior
-// itself (localStorage persistence, setTimeout scheduling) is not
-// unit-testable from Go and was instead verified by manual/visual
-// reading of the rendered template output per the addendum's
-// "Required verification" section.
 func TestStatsHTMLHandler_DarkModeAndRefreshControls(t *testing.T) {
 	fetch := func(h *harness) string {
 		srv := httptest.NewServer(h.server.StatsHTMLHandler())
@@ -372,5 +360,28 @@ func TestStatsHTMLHandler_ZeroOrNegativeCapDisablesTruncation(t *testing.T) {
 				t.Errorf("expected no truncation indicator with cap=%d, got:\n%s", capVal, body)
 			}
 		})
+	}
+}
+
+func TestStatsHTMLRefreshOptions(t *testing.T) {
+	h := newHarness(t, leaflib.VardiffConfig{}, 6*time.Minute)
+	rec := httptest.NewRecorder()
+	h.server.StatsHTMLHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, control := range []string{
+		`id="theme-toggle"`, `id="refresh-select"`, `<option value="0">Off`,
+		`<option value="5000">5s`, `<option value="10000" selected>10s`,
+		`<option value="30000">30s`, `<option value="60000">60s`,
+		"leaf-proxy-stats-theme", "leaf-proxy-stats-refresh-ms",
+	} {
+		if !strings.Contains(body, control) {
+			t.Errorf("missing dashboard control %q", control)
+		}
+	}
+	if strings.Contains(body, `http-equiv="refresh"`) {
+		t.Error("fixed refresh would override the selected interval")
 	}
 }
