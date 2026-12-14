@@ -344,59 +344,19 @@ func (uc *UpstreamClient) SeedHashDecodeErrorsTotal() uint64 {
 // comment. Connected()/ReconnectCount() expose this real health state
 // for metrics (see server.go's UpstreamHealth interface).
 func (uc *UpstreamClient) Connect(ctx context.Context) error {
-	if err := uc.dialAndLogin(ctx); err != nil {
-		return err
-	}
-	uc.connected.Store(true)
-	return nil
+	return uc.dialAndLogin(ctx)
 }
 
-// dialAndLogin performs the real dial + ManagedConnection registration
-// + login round-trip shared by both the initial Connect and every
-// reconnectLoop attempt. It does NOT start readLoop or flip
-// uc.connected — callers own that (Connect does it once for the
-// initial connection; reconnectLoop does it after a successful
-// redial).
-//
-// FIXED (this pass): readLoop MUST already be reading the socket
-// before login()'s request goes out, because login() blocks on
-// uc.pending waiting for a response that only readLoop's scanner
-// loop can ever deliver — readLoop is therefore started here, right
-// after uc.mc is assigned (under cmMu) and BEFORE login() is called,
-// rather than by callers after dialAndLogin returns. To avoid a
-// duplicate/uncoordinated readLoop goroutine when THIS login attempt
-// itself fails (dialAndLogin closes mc/cm on login failure, which is
-// what makes this same readLoop's scanner terminate too), readLoop is
-// told via loggedIn whether login for this exact connection ever
-// actually succeeded: if not, it exits quietly instead of invoking
-// reconnectLoop itself — that failure is already being surfaced as
-// this function's own return value, to whichever caller (Connect, or
-// reconnectLoop's own retry-with-backoff loop) is driving this
-// attempt, so a second, independent reconnectLoop invocation from
-// inside readLoop would be a real duplicate.
-//
-// stopHeartbeat is this connection generation's own heartbeat-stop
-// channel, created here (unconditionally, alongside loggedIn, before
-// readLoop is even started) and handed to readLoop so it can close it
-// exactly once when this generation's scanner loop ends, for ANY
-// reason (see readLoop's doc comment). The heartbeatLoop goroutine
-// itself is only actually started below, after loggedIn.Store(true)
-// — i.e. only once login has genuinely succeeded — so a login
-// failure never starts a heartbeat in the first place; readLoop
-// still closes stopHeartbeat in that case too, which is harmless
-// (nothing is listening on it yet) and keeps readLoop as the single,
-// unconditional owner of the close call rather than needing a second
-// "was it actually started" flag threaded through as well. See the
-// caveat above ManagedConnection.Context (connection.go) for why this
-// is a fresh plain channel per generation rather than something
-// derived from mc.Context().
-//
-// The heartbeat is started only under cmMu, after re-checking
-// uc.closed — see cmMu's doc comment above for why: this is what
-// keeps heartbeatWG.Add (here) from ever racing with
-// heartbeatWG.Wait (Close) when a reconnect's login happens to
-// finish concurrently with an operator-triggered Close.
+// dialAndLogin starts the reader before sending login so a response can
+// reach the pending request. Each generation owns its socket, manager
+// and heartbeat. Registration and successful login are both serialized
+// with Close, but no network I/O runs under cmMu.
 func (uc *UpstreamClient) dialAndLogin(ctx context.Context) error {
+	select {
+	case <-uc.closed:
+		return net.ErrClosed
+	default:
+	}
 	addr := fmt.Sprintf("%s:%d", uc.cfg.Host, uc.cfg.Port)
 	dialer := &net.Dialer{Timeout: uc.cfg.DialTimeout}
 
@@ -422,38 +382,43 @@ func (uc *UpstreamClient) dialAndLogin(ctx context.Context) error {
 		return fmt.Errorf("proxy: registering upstream connection: %w", err)
 	}
 	uc.cmMu.Lock()
+	select {
+	case <-uc.closed:
+		// Close may have finished while the dial was in progress.
+		uc.cmMu.Unlock()
+		cm.Shutdown()
+		return net.ErrClosed
+	default:
+	}
 	uc.cm = cm
 	uc.mc = mc
 	uc.cmMu.Unlock()
 
-	loggedIn := &atomic.Bool{}
+	// A login reply and EOF can arrive in the same read. Let readLoop
+	// distinguish that case from a failed login after dispatching the
+	// response. A closed channel without a value means failure.
+	loginResult := make(chan bool, 1)
+	defer close(loginResult)
 	stopHeartbeat := make(chan struct{})
-	go uc.readLoop(mc, loggedIn, stopHeartbeat)
+	go uc.readLoop(mc, cm, loginResult, stopHeartbeat)
 
 	if _, err := uc.login(ctx); err != nil {
 		_ = mc.Close("upstream login failed")
 		cm.Shutdown()
 		return err
 	}
-	loggedIn.Store(true)
-
 	uc.cmMu.Lock()
 	select {
 	case <-uc.closed:
-		// The client was explicitly Closed while this login was
-		// in flight -- Close has already (or is about to)
-		// tear this connection down and call heartbeatWG.Wait;
-		// starting a heartbeat now would both be pointless and
-		// risk the Add-after-Wait misuse cmMu's doc comment
-		// describes. Skip it; login itself genuinely succeeded,
-		// so this is still not an error.
 		uc.cmMu.Unlock()
-		return nil
+		return net.ErrClosed
 	default:
 	}
+	uc.connected.Store(true)
 	uc.heartbeatWG.Add(1)
 	uc.cmMu.Unlock()
 	go uc.heartbeatLoop(stopHeartbeat)
+	loginResult <- true
 	return nil
 }
 
@@ -481,11 +446,15 @@ func (uc *UpstreamClient) reconnectLoop() {
 		cancel()
 		if err == nil {
 			uc.reconnects.Add(1)
-			uc.connected.Store(true)
 			uc.logger.Printf("proxy: upstream connection re-established (reconnect #%d)", uc.reconnects.Load())
 			return
 		}
 
+		select {
+		case <-uc.closed:
+			return
+		default:
+		}
 		uc.logger.Printf("proxy: upstream reconnect attempt failed, retrying in %s: %v", backoff, err)
 		select {
 		case <-time.After(backoff):
@@ -524,8 +493,8 @@ func (uc *UpstreamClient) Close() error {
 		uc.cmMu.Lock()
 		close(uc.closed)
 		mc, cm := uc.mc, uc.cm
-		uc.cmMu.Unlock()
 		uc.connected.Store(false)
+		uc.cmMu.Unlock()
 		if mc != nil {
 			err = mc.Close("upstream client closed")
 		}
@@ -786,7 +755,7 @@ func (uc *UpstreamClient) sendKeepalive(ctx context.Context) error {
 }
 
 // heartbeatLoop is the goroutine body started by dialAndLogin
-// immediately after a successful login (loggedIn.Store(true)) --
+// immediately after a successful login --
 // ported from the reference's on-connect handler installing
 // `setInterval(pool.heartbeat, 30000)` right after `pool.login()`
 // (proxy.js ~line 672). It fires sendKeepalive every
@@ -1160,56 +1129,9 @@ func targetHexToDifficulty(targetHex string) (uint64, error) {
 	return maxVal / target, nil
 }
 
-// readLoop is the single goroutine reading from a specific upstream
-// socket (mc), dispatching every inbound line either to an
-// unsolicited job push (applyJob) or to whichever pending request
-// its "id" correlates with (mirrors proxy.js's
-// poolSocket/handlePoolMessage dispatch).
-//
-// readLoop takes mc explicitly (rather than reading uc.mc itself)
-// because dialAndLogin now starts a fresh readLoop for its own mc
-// BEFORE login() completes — see dialAndLogin's doc comment for why
-// that ordering is required — and by the time a later readLoop
-// invocation's scanner terminates, uc.mc may already have been
-// reassigned to a newer connection by a subsequent, unrelated
-// dialAndLogin call; reading uc.mc here would risk reading (or
-// racing on) the WRONG generation's socket instead of the one this
-// goroutine was actually started for.
-//
-// loggedIn reports whether THIS mc's own login round-trip ever
-// actually completed successfully. When the scanner terminates:
-//   - if uc.closed has fired, this is an explicit Close — no
-//     reconnect attempt.
-//   - if loggedIn is still false, this connection attempt's login
-//     itself failed (dialAndLogin closes mc/cm on login failure,
-//     which is what makes this scanner terminate) and that failure
-//     is already being surfaced as dialAndLogin's own return value
-//     to whichever caller (Connect, or reconnectLoop's own
-//     retry-with-backoff loop) is driving this attempt — starting a
-//     second, independent reconnectLoop from here would be a real
-//     duplicate of that caller's own retry path.
-//   - otherwise, this is a real, unplanned loss of a connection that
-//     HAD successfully logged in: readLoop flips uc.connected false
-//     and hands off to reconnectLoop to redial with backoff, exactly
-//     as this type's own doc comments on Connect and reconnectLoop
-//     already describe. (Fixed in an earlier pass: this hand-off was
-//     documented but never actually wired up — reconnectLoop was
-//     dead code, so a real connection loss previously left the
-//     client permanently down with no automatic recovery and a stuck
-//     Connected()==true reading.)
-//
-// stopHeartbeat is this same generation's heartbeat-stop channel
-// (see dialAndLogin's doc comment) — the scanner loop ending is the
-// ONLY place that currently knows, generation-precisely, "this
-// specific connection attempt is over" for any reason (explicit
-// Close, remote EOF, or a login failure that never started a
-// heartbeat at all), so readLoop closes it here, exactly once, as
-// the very first action after the loop ends and before any of the
-// existing closed/loggedIn checks below — this is what stops the
-// 30s heartbeat ticker (heartbeatLoop) for this generation promptly
-// on a real remote EOF, which mc.Context().Done() alone would not
-// do reliably (see connection.go's Context doc comment).
-func (uc *UpstreamClient) readLoop(mc *leaflib.ManagedConnection, loggedIn *atomic.Bool, stopHeartbeat chan struct{}) {
+// readLoop handles one generation. Release its resources on EOF, even
+// when login failed or a later reconnect is stuck waiting for the pool.
+func (uc *UpstreamClient) readLoop(mc *leaflib.ManagedConnection, cm *leaflib.ConnectionManager, loginResult <-chan bool, stopHeartbeat chan struct{}) {
 	scanner := bufio.NewScanner(mc)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
@@ -1220,27 +1142,18 @@ func (uc *UpstreamClient) readLoop(mc *leaflib.ManagedConnection, loggedIn *atom
 		uc.handleLine(line)
 	}
 
-	// This generation's connection is over, for any reason -- stop
-	// its heartbeat ticker (if one was ever started; closing an
-	// unstarted heartbeat's channel is harmless, see dialAndLogin's
-	// doc comment). readLoop is the single, unconditional owner of
-	// this close: it runs exactly once per generation (one readLoop
-	// goroutine per dialAndLogin call, whose scanner loop can only
-	// end once), so no sync.Once/extra guarding is needed here.
 	close(stopHeartbeat)
+	_ = mc.Close("upstream connection generation ended")
+	cm.Shutdown()
 
 	select {
 	case <-uc.closed:
-		// Explicit Close — no reconnect attempt.
 		return
-	default:
-	}
-	if !loggedIn.Load() {
-		// This connection attempt's own login never completed; the
-		// caller driving dialAndLogin already treats this as a
-		// failed attempt via its return value and will retry/back
-		// off itself. See doc comment above.
-		return
+	case ok := <-loginResult:
+		if !ok {
+			// The caller of dialAndLogin owns failed attempts.
+			return
+		}
 	}
 	uc.connected.Store(false)
 	uc.logger.Printf("proxy: upstream connection lost, starting reconnect loop: %v", scanner.Err())
