@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ import (
 // Tari base node. It lets job-management/template-refresh logic be
 // tested deterministically. Its GetBlockTemplate/BuildCandidateBlock
 // build the SAME real Tari-shaped Job/candidate data
-// (tariJobFromResult/tariBuildCandidateBlock, node.go) the production
+// (TariJobFromResult/BuildTariCandidateBlock, node.go) the production
 // GRPCNodeClient does, so session-level tests exercise the exact real
 // difficulty/candidate-construction logic, not a shadow reimplementation
 // of it — only the RPC transport itself (nodeGRPC's package-level
@@ -43,8 +43,8 @@ type fakeNodeClient struct {
 	// same way a real base node would (this codebase's real
 	// GRPCNodeClient.GetBlockTemplate achieves this via a fresh
 	// random coinbase-extra nonce buffer on every call — see node.go's
-	// doc comment). tariJobFromResult itself now mints job.ID as a
-	// purely random, opaque token (newRandomHexID) rather than
+	// doc comment). TariJobFromResult itself now mints job.ID as a
+	// purely random, opaque token (leaflib.NewRandomHexID) rather than
 	// deriving it from BlockHash (see that function's doc comment for
 	// why a content-derived ID was removed), so distinct BlockHash
 	// values are no longer what guarantees distinct job IDs here —
@@ -79,13 +79,13 @@ type fakeNodeClient struct {
 }
 
 func (f *fakeNodeClient) GetBlockTemplate(_ context.Context, payoutAddress string, algo poolpb.Algo) (*Job, error) {
-	f.lastRequestedAlgo = algo
 	call := f.templateCalls.Add(1)
 	if f.getBlockTemplateErr != nil {
 		return nil, f.getBlockTemplateErr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastRequestedAlgo = algo
 	blockHash := f.syntheticBlockHash(call)
 	result := &tari_generated.GetNewBlockResult{
 		BlockHash:       blockHash,
@@ -101,7 +101,7 @@ func (f *fakeNodeClient) GetBlockTemplate(_ context.Context, payoutAddress strin
 			TargetDifficulty: f.targetDifficulty,
 		},
 	}
-	return tariJobFromResult(result, algo)
+	return TariJobFromResult(result, algo)
 }
 
 // syntheticBlockHash builds a deterministic, real-shaped (32-byte)
@@ -138,7 +138,7 @@ func (f *fakeNodeClient) GetTipInfo(_ context.Context) (uint64, error) {
 }
 
 func (f *fakeNodeClient) BuildCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (uint64, any, error) {
-	return tariBuildCandidateBlock(job, nonce, proof)
+	return BuildTariCandidateBlock(job, nonce, proof)
 }
 
 func (f *fakeNodeClient) SubmitBlock(_ context.Context, candidate any) error {
@@ -162,11 +162,11 @@ func (f *fakeNodeClient) setHeight(h uint64) {
 	f.height = h
 }
 
-// TemplateBytesForRelay/JobFromTemplateBytes implement solo.NodeClient
+// TemplateBytesForRelay/JobFromTemplateBytes implement jobs.NodeClient
 // for this test double using the SAME real, production reconstruction
 // path direct.NodeClient uses (proto.Marshal/Unmarshal of the real
 // *tari_generated.GetNewBlockResult + this package's own
-// tariJobFromResult) -- so job_relay_test.go's adoption tests exercise
+// TariJobFromResult) -- so job_relay_test.go's adoption tests exercise
 // genuine (de)serialization, not a shadow/simplified stand-in.
 func (f *fakeNodeClient) TemplateBytesForRelay(job *Job) ([]byte, error) {
 	if job == nil {
@@ -184,7 +184,7 @@ func (f *fakeNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (*J
 	if err := proto.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("fakeNodeClient: JobFromTemplateBytes: unmarshal: %w", err)
 	}
-	return tariJobFromResult(&result, algo)
+	return TariJobFromResult(&result, algo)
 }
 
 func TestJobForSessionBuildsJobFromTemplate(t *testing.T) {
@@ -595,7 +595,7 @@ func TestJobMarkNonceUsedCapsDistinctNonceGrowth(t *testing.T) {
 			t.Fatalf("nonce %d (below the cap) must be reported as newly recorded", i)
 		}
 	}
-	if got := len(job.usedNonces); got != maxTrackedNoncesPerJob {
+	if got := len(job.nonceHistory().used); got != maxTrackedNoncesPerJob {
 		t.Fatalf("expected exactly %d tracked nonces at the cap, got %d", maxTrackedNoncesPerJob, got)
 	}
 
@@ -604,7 +604,7 @@ func TestJobMarkNonceUsedCapsDistinctNonceGrowth(t *testing.T) {
 	if job.MarkNonceUsed(maxTrackedNoncesPerJob) {
 		t.Fatal("a genuinely new nonce beyond the cap must be rejected, not newly recorded")
 	}
-	if got := len(job.usedNonces); got != maxTrackedNoncesPerJob {
+	if got := len(job.nonceHistory().used); got != maxTrackedNoncesPerJob {
 		t.Fatalf("expected the tracked-nonce count to stay bounded at %d after a beyond-cap rejection, got %d", maxTrackedNoncesPerJob, got)
 	}
 

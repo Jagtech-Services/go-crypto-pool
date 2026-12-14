@@ -52,7 +52,7 @@ func directForceDistinctCachedJob(t *testing.T, h *directTestHarness, xn string,
 	sess := directSessionByXN(t, h, xn)
 	job, err := h.jm.RestampDifficulty(context.Background(), sess.JobKey(), newDifficulty)
 	if err != nil {
-		t.Fatalf("RestampDifficulty(session %s, %d): %v", sess.sessionID, newDifficulty, err)
+		t.Fatalf("RestampDifficulty(session %s, %d): %v", sess.SessionID, newDifficulty, err)
 	}
 	job.CreatedAt = time.Now()
 	return job
@@ -82,7 +82,7 @@ func TestDirectPushFreshJobOnStaleOrUnknownJob(t *testing.T) {
 	loginJobID := directCurrentJobIDForSession(t, h.directTestHarness, xn)
 
 	fresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	h.send(solo.Request{ID: 2, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: "0000000000000000", Nonce: directXNPrefixedNonceHex(xn, 1),
@@ -154,7 +154,7 @@ func TestDirectPushFreshJobOnJobExpired(t *testing.T) {
 	oldJob.CreatedAt = time.Now().Add(-time.Hour)
 
 	fresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	h.send(solo.Request{ID: 2, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: oldJobID, Nonce: directXNPrefixedNonceHex(xn, 1),
@@ -212,7 +212,7 @@ func TestDirectPushFreshJobOnDuplicateNonce(t *testing.T) {
 	// for this test) suppress the push -- see
 	// directForceDistinctCachedJob's doc comment.
 	fresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	h.send(solo.Request{ID: 3, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: jobID, Nonce: nonce,
@@ -255,7 +255,7 @@ func TestDirectPushFreshJobOnDifficultyFloorMiss(t *testing.T) {
 	jobID := directCurrentJobIDForSession(t, h.directTestHarness, xn)
 
 	fresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	h.send(solo.Request{ID: 2, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: jobID, Nonce: classificationRXTNonceHex(1),
@@ -303,7 +303,7 @@ func TestDirectPushFreshJobDoesNotFireForUnrelatedRejection(t *testing.T) {
 	jobID := directCurrentJobIDForSession(t, h.directTestHarness, xn)
 
 	directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	badNonce := flipFirstHexNibble(directXNPrefixedNonceHex(xn, 1))
 	h.send(solo.Request{ID: 2, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{

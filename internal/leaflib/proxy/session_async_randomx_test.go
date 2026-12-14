@@ -277,10 +277,10 @@ func TestSessionRandomXAsyncDispatch_ReadLoopProcessesSecondLineWhileFirstPendin
 	}
 
 	sess := h.onlySession()
-	if sess.blockCount.Load() != 1 {
-		t.Errorf("expected local blockCount=1 for the genuine upstream-forward candidate, got %d", sess.blockCount.Load())
+	if sess.BlockCount.Load() != 1 {
+		t.Errorf("expected local blockCount=1 for the genuine upstream-forward candidate, got %d", sess.BlockCount.Load())
 	}
-	if sess.shareCount.Load() != 2 {
-		t.Errorf("expected local shareCount=2 (both submits credited locally, one via the local-only path and one via the upstream-forward path), got %d", sess.shareCount.Load())
+	if sess.ShareCount.Load() != 2 {
+		t.Errorf("expected local shareCount=2 (both submits credited locally, one via the local-only path and one via the upstream-forward path), got %d", sess.ShareCount.Load())
 	}
 }

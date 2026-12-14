@@ -40,10 +40,10 @@ func TestSessionLogin_ForcedMinDifficulty_RaisesStartingDifficulty(t *testing.T)
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != operatorFloor {
+	if got := sess.CurrentDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected starting difficulty to be raised to the operator floor %d, got %d", operatorFloor, got)
 	}
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected forcedMinDifficulty to be captured as %d, got %d", operatorFloor, got)
 	}
 	if loginResp.Result.Job.JobID == "" {
@@ -77,12 +77,12 @@ func TestSessionLogin_ForcedMinDifficulty_BelowPortStartingDifficulty_NoOp(t *te
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != portStartDiff {
+	if got := sess.CurrentDifficulty.Load(); got != portStartDiff {
 		t.Fatalf("expected the port's own starting difficulty %d to be unaffected by a lower floor, got %d", portStartDiff, got)
 	}
 	// The floor is still recorded (it constrains future retargets),
 	// even though it didn't need to raise the starting value.
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected forcedMinDifficulty to be captured as %d regardless, got %d", operatorFloor, got)
 	}
 }
@@ -102,7 +102,7 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty(t *testing.T) {
 	// directly, itself, from the test goroutine; a short interval
 	// would also let the real background runVardiffLoop goroutine
 	// (started by handleConn) fire concurrently and race this test's
-	// own direct sess.connectedAt mutation below (a real, confirmed
+	// own direct sess.ConnectedAt mutation below (a real, confirmed
 	// `go test -race` failure otherwise: connectedAt is a plain
 	// time.Time, not synchronized, and is only safe to write here
 	// because the background loop's own gate never fires within the
@@ -128,7 +128,7 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected forcedMinDifficulty to be captured as %d, got %d", operatorFloor, got)
 	}
 
@@ -139,7 +139,7 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty(t *testing.T) {
 	// curDiff*0.9) drives the difficulty steadily downward across
 	// repeated ticks -- exactly the scenario that would eventually
 	// undercut the floor without this fix.
-	sess.connectedAt = time.Now().Add(-1 * time.Hour)
+	sess.ConnectedAt = time.Now().Add(-1 * time.Hour)
 
 	// Drain the job pushes maybeRetarget triggers on every real
 	// change so the read loop doesn't need to (this test drives
@@ -156,12 +156,12 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty(t *testing.T) {
 	}()
 
 	for i := 0; i < 30; i++ {
-		sess.maybeRetarget()
-		if got := sess.currentDifficulty.Load(); got < operatorFloor {
+		sess.MaybeRetarget()
+		if got := sess.CurrentDifficulty.Load(); got < operatorFloor {
 			t.Fatalf("retarget tick %d: currentDifficulty=%d undercut the operator floor %d", i, got, operatorFloor)
 		}
 	}
-	if got := sess.currentDifficulty.Load(); got != operatorFloor {
+	if got := sess.CurrentDifficulty.Load(); got != operatorFloor {
 		t.Errorf("expected repeated decaying retargets to eventually settle exactly at the floor %d, got %d", operatorFloor, got)
 	}
 
@@ -219,7 +219,7 @@ func TestSessionLogin_PoolTargetDiffCapsPortStartingDifficulty(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != poolTargetDiff {
+	if got := sess.CurrentDifficulty.Load(); got != poolTargetDiff {
 		t.Fatalf("expected starting difficulty to be capped down to the pool's target_diff %d, got %d", poolTargetDiff, got)
 	}
 }
@@ -258,10 +258,10 @@ func TestSessionLogin_PoolTargetDiffCapsForcedMinDifficultyFloor(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != poolTargetDiff {
+	if got := sess.CurrentDifficulty.Load(); got != poolTargetDiff {
 		t.Fatalf("expected the pool's target_diff %d to win even over the operator's forced floor %d, got %d", poolTargetDiff, operatorFloor, got)
 	}
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected forcedMinDifficulty to still record the operator's RAW, uncapped floor %d, got %d", operatorFloor, got)
 	}
 }
@@ -301,7 +301,7 @@ func TestSessionLogin_PoolDiffCapDisabled_PortStartingDifficultyNotCapped(t *tes
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != portStartDiff {
+	if got := sess.CurrentDifficulty.Load(); got != portStartDiff {
 		t.Fatalf("expected starting difficulty to remain at the port's own %d (cap disabled), got %d", portStartDiff, got)
 	}
 }
@@ -330,7 +330,7 @@ func TestSessionLogin_PoolDiffCapEnabledExplicit_StillCapsPortStartingDifficulty
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != poolTargetDiff {
+	if got := sess.CurrentDifficulty.Load(); got != poolTargetDiff {
 		t.Fatalf("expected starting difficulty to be capped down to the pool's target_diff %d (cap explicitly enabled), got %d", poolTargetDiff, got)
 	}
 }
@@ -367,7 +367,7 @@ func TestSessionLogin_PoolTargetDiffHigherThanFloors_NoRegression(t *testing.T) 
 
 	sess := h.onlySession()
 	// max(portStartDiff=300_000, cfg.MinDifficulty=10_000, operatorFloor=50_000) == 300_000.
-	if got := sess.currentDifficulty.Load(); got != portStartDiff {
+	if got := sess.CurrentDifficulty.Load(); got != portStartDiff {
 		t.Fatalf("expected the existing max()-of-floors starting difficulty %d to be unaffected by a HIGHER pool target_diff, got %d", portStartDiff, got)
 	}
 }
@@ -406,7 +406,7 @@ func TestSessionLogin_NoPoolTemplateYet_FallsBackToUncappedFloors(t *testing.T) 
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != portStartDiff {
+	if got := sess.CurrentDifficulty.Load(); got != portStartDiff {
 		t.Fatalf("expected the uncapped max()-of-floors starting difficulty %d (no pool target_diff known), got %d", portStartDiff, got)
 	}
 }
@@ -445,14 +445,14 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty_StillUnaffected(t *test
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != poolTargetDiff {
+	if got := sess.CurrentDifficulty.Load(); got != poolTargetDiff {
 		t.Fatalf("expected the session to START at the pool-capped difficulty %d, got %d", poolTargetDiff, got)
 	}
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("expected forcedMinDifficulty to still record the operator's RAW floor %d, got %d", operatorFloor, got)
 	}
 
-	sess.connectedAt = time.Now().Add(-1 * time.Hour)
+	sess.ConnectedAt = time.Now().Add(-1 * time.Hour)
 
 	done := make(chan struct{})
 	go func() {
@@ -466,12 +466,12 @@ func TestMaybeRetarget_NeverUndercutsForcedMinDifficulty_StillUnaffected(t *test
 	}()
 
 	for i := 0; i < 30; i++ {
-		sess.maybeRetarget()
-		if got := sess.currentDifficulty.Load(); got < operatorFloor {
+		sess.MaybeRetarget()
+		if got := sess.CurrentDifficulty.Load(); got < operatorFloor {
 			t.Fatalf("retarget tick %d: currentDifficulty=%d undercut the operator floor %d -- the login-time pool cap must never reach maybeRetarget", i, got, operatorFloor)
 		}
 	}
-	if got := sess.currentDifficulty.Load(); got != operatorFloor {
+	if got := sess.CurrentDifficulty.Load(); got != operatorFloor {
 		t.Errorf("expected repeated decaying retargets to climb back up to and settle exactly at the operator floor %d, got %d", operatorFloor, got)
 	}
 

@@ -1024,7 +1024,7 @@ func sessionXN(t *testing.T, h *testHarness, sessionID string) string {
 	h.server.mu.RLock()
 	defer h.server.mu.RUnlock()
 	for _, s := range h.server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			return s.XN()
 		}
 	}
@@ -1073,9 +1073,9 @@ func sessionByXN(t *testing.T, h *testHarness, xn string) *Session {
 func currentJobIDForSession(t *testing.T, h *testHarness, xn string) string {
 	t.Helper()
 	sess := sessionByXN(t, h, xn)
-	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
+	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.CurrentDifficulty.Load())
 	if err != nil {
-		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.sessionID, xn, err)
+		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.SessionID, xn, err)
 	}
 	return job.ID
 }
@@ -1089,9 +1089,9 @@ func currentJobIDForSession(t *testing.T, h *testHarness, xn string) string {
 func currentJobForSession(t *testing.T, h *testHarness, xn string) *Job {
 	t.Helper()
 	sess := sessionByXN(t, h, xn)
-	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
+	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.CurrentDifficulty.Load())
 	if err != nil {
-		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.sessionID, xn, err)
+		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.SessionID, xn, err)
 	}
 	return job
 }
@@ -1773,7 +1773,7 @@ func sessionByID(t *testing.T, h *testHarness, sessionID string) *Session {
 	h.server.mu.RLock()
 	defer h.server.mu.RUnlock()
 	for _, s := range h.server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			return s
 		}
 	}
@@ -1866,8 +1866,8 @@ func TestInvalidateAndRepushJobsStillPushesOnDifficultyChange(t *testing.T) {
 	// per-session job-cache key the real path uses (sess.JobKey(),
 	// never sess.XN() -- see leaflib.NewJobCacheKey).
 	sess := sessionByID(t, h, sessionID)
-	newDiff := sess.currentDifficulty.Load() * 2
-	sess.currentDifficulty.Store(newDiff)
+	newDiff := sess.CurrentDifficulty.Load() * 2
+	sess.CurrentDifficulty.Store(newDiff)
 	if _, err := h.jm.RestampDifficulty(context.Background(), sess.JobKey(), newDiff); err != nil {
 		t.Fatalf("RestampDifficulty: %v", err)
 	}

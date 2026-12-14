@@ -281,15 +281,15 @@ func formatHashrate(hz float64) string {
 func (s *Server) StatsHTMLHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := s.Stats()
-		shown, truncated := capSessionsForDisplay(st.Sessions, s.statsPageMaxSessions)
+		shown, truncated := capSessionsForDisplay(st.Sessions, s.StatsPageMaxSessions)
 		data := statsPageData{
 			GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
 			Stats:                st,
 			MaxAddressLabels:     s.maxAddressLabels,
 			AddressCapped:        len(st.MinersByAddress) > 0 && st.MinersByAddress[len(st.MinersByAddress)-1].Address == "other",
-			HideRemoteAddress:    s.hideRemoteAddress.Load(),
+			HideRemoteAddress:    s.HideRemoteAddress.Load(),
 			ShownSessions:        shown,
-			StatsPageMaxSessions: s.statsPageMaxSessions,
+			StatsPageMaxSessions: s.StatsPageMaxSessions,
 			SessionsCapped:       truncated,
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -347,7 +347,7 @@ type MinersAPIOverview struct {
 // miner-spoofability caveat for EstimatedHashrateHz/ShareCount below
 // a below-upstream-target share), JSON-shaped instead of HTML-row-
 // shaped. RemoteAddr uses `omitempty` AND is only ever populated when
-// s.hideRemoteAddress is false (MinersJSONHandler below) -- when
+// s.HideRemoteAddress is false (MinersJSONHandler below) -- when
 // hidden, the key is genuinely ABSENT from the marshaled JSON, not
 // merely empty-stringed, mirroring StatsHTMLHandler's own "omit the
 // column entirely" behavior for the HTML table.
@@ -407,7 +407,7 @@ type MinersAPIResponse struct {
 func (s *Server) MinersJSONHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := s.Stats()
-		hideRemote := s.hideRemoteAddress.Load()
+		hideRemote := s.HideRemoteAddress.Load()
 
 		miners := make([]MinerAPIEntry, 0, len(st.Sessions))
 		for _, sess := range st.Sessions {

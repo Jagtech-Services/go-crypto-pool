@@ -434,11 +434,11 @@ func TestSession_ShareBelowBlockTarget_CreditedLocallyNotForwarded(t *testing.T)
 	if h.validator.callCount() != 0 {
 		t.Fatalf("REGRESSION: share below job.UpstreamShareDiff must credit locally WITHOUT ever calling the real RandomX re-validation -- got %d call(s)", h.validator.callCount())
 	}
-	if sess.shareCount.Load() != 1 {
-		t.Errorf("expected local shareCount=1, got %d", sess.shareCount.Load())
+	if sess.ShareCount.Load() != 1 {
+		t.Errorf("expected local shareCount=1, got %d", sess.ShareCount.Load())
 	}
-	if sess.blockCount.Load() != 0 {
-		t.Errorf("expected local blockCount=0 (not a block-level find), got %d", sess.blockCount.Load())
+	if sess.BlockCount.Load() != 0 {
+		t.Errorf("expected local blockCount=0 (not a block-level find), got %d", sess.BlockCount.Load())
 	}
 }
 
@@ -471,8 +471,8 @@ func TestSession_ShareMeetingBlockTarget_ForwardedUpstream(t *testing.T) {
 	if h.upstream.lastJob != "upstream-job-1" {
 		t.Errorf("expected the upstream pool's OWN job_id to be forwarded, got %q", h.upstream.lastJob)
 	}
-	if sess.blockCount.Load() != 1 {
-		t.Errorf("expected local blockCount=1, got %d", sess.blockCount.Load())
+	if sess.BlockCount.Load() != 1 {
+		t.Errorf("expected local blockCount=1, got %d", sess.BlockCount.Load())
 	}
 }
 
@@ -504,11 +504,11 @@ func TestSession_UpstreamForwardCandidate_FailedRevalidation_RejectedNotDowngrad
 	if h.upstream.callCount() != 0 {
 		t.Fatalf("a share failing real re-validation must NEVER be forwarded upstream, got %d call(s)", h.upstream.callCount())
 	}
-	if sess.shareCount.Load() != 0 {
-		t.Errorf("expected NO local credit (not downgraded to a local-only share) for a failed re-validation, got shareCount=%d", sess.shareCount.Load())
+	if sess.ShareCount.Load() != 0 {
+		t.Errorf("expected NO local credit (not downgraded to a local-only share) for a failed re-validation, got shareCount=%d", sess.ShareCount.Load())
 	}
-	if sess.blockCount.Load() != 0 {
-		t.Errorf("expected blockCount=0 for a failed re-validation, got %d", sess.blockCount.Load())
+	if sess.BlockCount.Load() != 0 {
+		t.Errorf("expected blockCount=0 for a failed re-validation, got %d", sess.BlockCount.Load())
 	}
 }
 
@@ -539,8 +539,8 @@ func TestSession_ShareBelowStaticDifficulty_RejectedWithoutValidatorCall(t *test
 	if h.upstream.callCount() != 0 {
 		t.Errorf("a share below StaticDifficulty must never be forwarded upstream, got %d call(s)", h.upstream.callCount())
 	}
-	if sess.shareCount.Load() != 0 {
-		t.Errorf("expected NO local credit for a share below StaticDifficulty, got shareCount=%d", sess.shareCount.Load())
+	if sess.ShareCount.Load() != 0 {
+		t.Errorf("expected NO local credit for a share below StaticDifficulty, got shareCount=%d", sess.ShareCount.Load())
 	}
 }
 
@@ -663,7 +663,7 @@ func TestJobManager_NoUpstreamTemplateYet(t *testing.T) {
 // comment) -- driving two consecutive NextJob calls through the real
 // production entry point can never coincidentally collide on the same
 // job_id, so the real gate this method backs
-// (Server.repushAllSessions' `if sess.alreadyDelivered(job) {
+// (Server.repushAllSessions' `if sess.AlreadyDelivered(job) {
 // continue }`) is only exercisable directly at this level, exactly as
 // the brief anticipates.
 //
@@ -685,20 +685,20 @@ func TestSession_AlreadyDelivered_SameJobSameDifficultyIsDeliveredAgain(t *testi
 		t.Fatal("expected a session after login")
 	}
 
-	// nil job never matches -- mirrors solo.Session.alreadyDelivered's
+	// nil job never matches -- mirrors solo.Session.AlreadyDelivered's
 	// own explicit nil guard.
-	if sess.alreadyDelivered(nil) {
+	if sess.AlreadyDelivered(nil) {
 		t.Fatal("alreadyDelivered(nil) must be false")
 	}
 
 	// Obtain two REAL, independently-issued jobs from the real
 	// JobManager, at the session's own current difficulty -- exactly
 	// what Server.repushAllSessions itself does on every call.
-	jobA, err := h.server.jobs.NextJob(sess.currentDifficulty.Load())
+	jobA, err := h.server.jobs.NextJob(sess.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("NextJob (A): %v", err)
 	}
-	jobB, err := h.server.jobs.NextJob(sess.currentDifficulty.Load())
+	jobB, err := h.server.jobs.NextJob(sess.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("NextJob (B): %v", err)
 	}
@@ -709,9 +709,9 @@ func TestSession_AlreadyDelivered_SameJobSameDifficultyIsDeliveredAgain(t *testi
 	// Reset this session's delivery bookkeeping to a clean, known
 	// slate (login already delivered its own job via jobPayload) so
 	// the cases below start from "nothing delivered yet".
-	sess.lastDeliveredJobID.Store("")
-	sess.lastDeliveredDifficulty.Store(uint64(0))
-	if sess.alreadyDelivered(jobA) {
+	sess.LastDeliveredJobID.Store("")
+	sess.LastDeliveredDifficulty.Store(uint64(0))
+	if sess.AlreadyDelivered(jobA) {
 		t.Fatal("alreadyDelivered must be false before anything has actually been delivered")
 	}
 
@@ -725,7 +725,7 @@ func TestSession_AlreadyDelivered_SameJobSameDifficultyIsDeliveredAgain(t *testi
 	// be reported as already delivered -- this is the exact condition
 	// that makes Server.repushAllSessions skip a redundant,
 	// unsolicited repush of a job this session already has.
-	if !sess.alreadyDelivered(jobA) {
+	if !sess.AlreadyDelivered(jobA) {
 		t.Fatal("expected alreadyDelivered(jobA) to be true immediately after jobPayload(jobA) delivered it -- this is the real gate repushAllSessions relies on")
 	}
 
@@ -733,7 +733,7 @@ func TestSession_AlreadyDelivered_SameJobSameDifficultyIsDeliveredAgain(t *testi
 	// (different job_id) must NOT be considered already delivered --
 	// proving this isn't "never repush again after the first
 	// delivery".
-	if sess.alreadyDelivered(jobB) {
+	if sess.AlreadyDelivered(jobB) {
 		t.Fatal("expected alreadyDelivered(jobB) to be false -- jobB has a different job_id than what was actually delivered")
 	}
 
@@ -746,7 +746,7 @@ func TestSession_AlreadyDelivered_SameJobSameDifficultyIsDeliveredAgain(t *testi
 	// target update sharing the same job_id must still reach the
 	// miner.
 	retargeted := &Job{ID: jobA.ID, StaticDifficulty: jobA.StaticDifficulty + 1}
-	if sess.alreadyDelivered(retargeted) {
+	if sess.AlreadyDelivered(retargeted) {
 		t.Fatal("expected alreadyDelivered to be false when StaticDifficulty genuinely changed, even with the same job_id")
 	}
 }

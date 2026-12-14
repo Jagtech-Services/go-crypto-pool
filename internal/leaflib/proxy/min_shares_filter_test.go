@@ -13,7 +13,7 @@ import (
 // round-trip for a share comfortably below the harness's upstream
 // target_diff (1,000,000) but above its starting difficulty (1000) --
 // a real, locally-credited-only share that increments
-// sess.shareCount exactly like TestSession_LoginGetJobSubmit_FullFlow
+// sess.ShareCount exactly like TestSession_LoginGetJobSubmit_FullFlow
 // (session_test.go) already proves. Used by the tests below purely to
 // get a session's shareCount above 0; the accept/local-vs-upstream
 // distinction itself is already covered elsewhere and is not this
@@ -53,7 +53,7 @@ func TestMetricsMinSharesFilter_DefaultOff_ByteIdenticalToExistingBehavior(t *te
 	if sess == nil {
 		t.Fatal("expected a registered session after login")
 	}
-	if got := sess.shareCount.Load(); got != 0 {
+	if got := sess.ShareCount.Load(); got != 0 {
 		t.Fatalf("test setup bug: expected a zero-share session, got shareCount=%d", got)
 	}
 
@@ -99,7 +99,7 @@ func TestMetricsMinSharesFilter_Enabled_ExcludesZeroShareSession(t *testing.T) {
 	if sess == nil {
 		t.Fatal("expected a registered session after login")
 	}
-	if got := sess.shareCount.Load(); got != 0 {
+	if got := sess.ShareCount.Load(); got != 0 {
 		t.Fatalf("test setup bug: expected a zero-share session, got shareCount=%d", got)
 	}
 
@@ -127,7 +127,7 @@ func TestMetricsMinSharesFilter_Enabled_ExcludesZeroShareSession(t *testing.T) {
 	// --- same session, now with >= 1 share: visible again everywhere ---
 
 	submitLocalShare(t, c, loginResp)
-	if got := sess.shareCount.Load(); got == 0 {
+	if got := sess.ShareCount.Load(); got == 0 {
 		t.Fatal("test setup bug: expected shareCount > 0 after submitLocalShare")
 	}
 

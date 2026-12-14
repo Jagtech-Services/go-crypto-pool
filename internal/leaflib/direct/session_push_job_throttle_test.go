@@ -37,7 +37,7 @@ func TestDirectPushFreshJobOnStaleSubmitThrottledDuringBurst(t *testing.T) {
 	sessionID, xn := directLogin(t, h.directTestHarness, realTariTestAddress("drr-push-throttle-burst"))
 
 	fresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, freshDiff)
-	directSessionByID(t, h.directTestHarness, sessionID).currentDifficulty.Store(freshDiff)
+	directSessionByID(t, h.directTestHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	const burstSize = 3
 	for i := 0; i < burstSize; i++ {
@@ -105,7 +105,7 @@ func TestDirectPushFreshJobOnStaleSubmitPushesAgainAfterWindowElapses(t *testing
 	sess.pushFreshJobOnStaleSubmitNow = func() time.Time { return time.Unix(0, fakeNowNanos.Load()) }
 
 	firstFresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, firstFreshDiff)
-	sess.currentDifficulty.Store(firstFreshDiff)
+	sess.CurrentDifficulty.Store(firstFreshDiff)
 
 	h.send(solo.Request{ID: 2, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: "0000000000000000", Nonce: directXNPrefixedNonceHex(xn, 1),
@@ -137,7 +137,7 @@ func TestDirectPushFreshJobOnStaleSubmitPushesAgainAfterWindowElapses(t *testing
 	// reason) suppress this third push.
 	fakeNowNanos.Add(int64(freshJobOnStaleSubmitMinInterval + time.Second))
 	secondFresh := directForceDistinctCachedJob(t, h.directTestHarness, xn, secondFreshDiff)
-	sess.currentDifficulty.Store(secondFreshDiff)
+	sess.CurrentDifficulty.Store(secondFreshDiff)
 
 	h.send(solo.Request{ID: 4, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 		ID: sessionID, JobID: "0000000000000000", Nonce: directXNPrefixedNonceHex(xn, 3),

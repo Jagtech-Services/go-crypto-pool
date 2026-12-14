@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"runtime/debug"
 	"sync"
-	"sync/atomic"
+
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo/metrics"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
@@ -27,6 +27,11 @@ import (
 // entire leaf-solo vertical slice. There is deliberately no backend
 // connection anywhere in this type.
 type Server struct {
+	stratum.ServerCore
+	repushMu         sync.Mutex
+	lastRepushHeight uint64
+	lastRepushSet    bool
+
 	cm         *leaflib.ConnectionManager
 	jobManager *JobManager
 	node       NodeClient
@@ -51,31 +56,6 @@ type Server struct {
 	// (zero fields replaced by sane defaults) once, in NewServer.
 	vardiff VardiffConfig
 
-	// invalidShareGuardConfig configures the shared, per-session
-	// consecutive-invalid-share disconnect mechanism (see
-	// leaflib.InvalidShareGuard's doc comment for the full
-	// DISPATCH_BRIEF.md 2026-09-10 Fix 2b rationale). Defaults to
-	// leaflib.DefaultInvalidShareGuardConfig() (enabled) in NewServer
-	// — unlike EnableTrust, this is a security-hardening default
-	// that protects a deployment out of the box, not an opt-in
-	// throughput tradeoff — but remains fully overridable (including
-	// disabling it entirely) via SetInvalidShareGuardConfig before
-	// Serve begins accepting connections.
-	invalidShareGuardConfig leaflib.InvalidShareGuardConfig
-
-	// addressFlags is nil unless EnableAddressFlags has been called
-	// -- the real, manual ban/forced-minimum-difficulty enforcement
-	// point (see internal/leaflib/addressflags's package doc comment
-	// for the full rationale on why this belongs here, at the leaf,
-	// rather than at the backend). nil means every login is accepted
-	// regardless of what the backend's address_flags table (or a
-	// leaf-solo operator's local flags file) says -- the same "opt-in,
-	// no surprise behavior change for a caller that never wires this"
-	// story EnableMetrics already has. Consulted by
-	// session.go's handleLogin (ban rejection + starting-difficulty
-	// floor) and vardiff.go's maybeRetarget (retarget floor).
-	addressFlags *addressflags.Cache
-
 	mu       sync.RWMutex
 	sessions map[uint64]*Session
 
@@ -98,40 +78,6 @@ type Server struct {
 	// Defaults to metrics.DefaultMaxAddressLabels; overridden by
 	// EnableMetrics when called with a positive value.
 	maxAddressLabels int
-
-	// statsPageMaxSessions caps how many SessionStat rows
-	// StatsHTMLHandler actually renders in its "Connected sessions"
-	// table -- NOT the same as ActiveSessions (which stays uncapped)
-	// and NOT applied inside Stats() itself (see
-	// capSessionsForDisplay's own doc comment in statsui.go).
-	// Defaults to DefaultStatsPageMaxSessions. 0/negative disables
-	// the cap entirely (render everything). Set via
-	// SetStatsPageMaxSessions.
-	statsPageMaxSessions int
-
-	// hideRemoteAddress, when true, tells StatsHTMLHandler to omit
-	// the "Remote address" column (both header and value) from the
-	// rendered stats page entirely -- see SetHideRemoteAddress.
-	// Defaults to false (existing behavior: remote addresses shown)
-	// since this is an opt-in privacy control, not a security-fix
-	// default change -- unlike the metrics-listen-address bind
-	// default, which changed to localhost-only (see
-	// cmd/leaf-solo/main.go), this flag intentionally still defaults
-	// off so operators who want the existing page unchanged get
-	// exactly that.
-	//
-	// HARDENING FIX (FIX_BRIEF.md, finding #20): atomic.Bool, not a
-	// plain bool -- every real main.go calls SetHideRemoteAddress
-	// exactly once before Serve begins accepting connections, so
-	// this was benign in practice, but statsui.go's StatsHTMLHandler
-	// reads it from within an http.HandlerFunc closure invoked on a
-	// per-request goroutine, and a plain bool read there races (under
-	// `go test -race`) against any write from a DIFFERENT goroutine
-	// -- e.g. a future caller that (unlike today's main.go) invokes
-	// SetHideRemoteAddress after Serve has already started. Matches
-	// this codebase's existing atomic-heavy concurrency style
-	// elsewhere (Session.loggedIn, UpstreamClient.connected, etc.).
-	hideRemoteAddress atomic.Bool
 
 	// randomxPool is the bounded, server-wide worker pool session.go's
 	// handleSubmit dispatches RandomX-family (RXT/RXM) share validation
@@ -210,17 +156,16 @@ func NewServer(cm *leaflib.ConnectionManager, jobManager *JobManager, node NodeC
 		logger = log.Default()
 	}
 	s := &Server{
-		cm:                      cm,
-		jobManager:              jobManager,
-		node:                    node,
-		validators:              validators,
-		network:                 network,
-		logger:                  logger,
-		vardiff:                 vardiff.Normalized(),
-		sessions:                make(map[uint64]*Session),
-		maxAddressLabels:        metrics.DefaultMaxAddressLabels,
-		statsPageMaxSessions:    DefaultStatsPageMaxSessions,
-		invalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig(),
+		cm:               cm,
+		jobManager:       jobManager,
+		node:             node,
+		validators:       validators,
+		network:          network,
+		logger:           logger,
+		vardiff:          vardiff.Normalized(),
+		sessions:         make(map[uint64]*Session),
+		maxAddressLabels: metrics.DefaultMaxAddressLabels,
+		ServerCore:       stratum.ServerCore{StatsPageMaxSessions: DefaultStatsPageMaxSessions, InvalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig()},
 		// workers=0/queueSize=0 lets NewAsyncValidationPool apply its
 		// own defaults (DefaultAsyncValidationWorkers() ==
 		// runtime.NumCPU() for workers, NOT a hardcoded literal --
@@ -243,7 +188,7 @@ func NewServer(cm *leaflib.ConnectionManager, jobManager *JobManager, node NodeC
 	// leaf-direct's template-distribution metrics need it. Wrapped at
 	// this call site rather than changing invalidateAndRepushJobs'
 	// own signature.
-	s.unsubscribe = jobManager.Subscribe(func(_ string) { s.invalidateAndRepushJobs() })
+	s.unsubscribe = jobManager.Subscribe(func(_ string) { s.onJobCacheInvalidated() })
 	return s
 }
 
@@ -261,19 +206,6 @@ func NewServer(cm *leaflib.ConnectionManager, jobManager *JobManager, node NodeC
 func (s *Server) SetRandomXWorkerPoolSize(workers, queueSize int) {
 	s.randomxPool.Stop()
 	s.randomxPool = NewAsyncValidationPool(workers, queueSize)
-}
-
-// SetInvalidShareGuardConfig overrides this Server's default
-// leaflib.InvalidShareGuardConfig (see that field's own doc comment
-// and leaflib.InvalidShareGuard's package-level doc comment for the
-// full DISPATCH_BRIEF.md 2026-09-10 Fix 2b rationale). Must be called
-// before Serve begins accepting connections -- sessions capture
-// s.invalidShareGuardConfig once, at newSession time. Passing
-// InvalidShareGuardConfig{Enabled: false} disables the mechanism
-// entirely.
-func (s *Server) SetInvalidShareGuardConfig(cfg leaflib.InvalidShareGuardConfig) {
-	s.invalidShareGuardConfig = cfg.Normalized()
-	s.invalidShareGuardConfig.Enabled = cfg.Enabled
 }
 
 // EnableMetrics constructs a *metrics.Metrics wired to this Server's
@@ -320,25 +252,6 @@ func (s *Server) EnableMetrics(version string, maxAddressLabels int) *metrics.Me
 	return m
 }
 
-// SetHideRemoteAddress opts this server's stats HTML page into
-// omitting the "Remote address" column entirely (both header and
-// per-session value) — see the hideRemoteAddress field's doc comment.
-// Safe to call at any point before or after Serve begins accepting
-// connections; StatsHTMLHandler reads it fresh on every request.
-func (s *Server) SetHideRemoteAddress(hide bool) {
-	s.hideRemoteAddress.Store(hide)
-}
-
-// SetStatsPageMaxSessions sets the -stats-page-max-sessions/
-// LEAF_SOLO_STATS_PAGE_MAX_SESSIONS cap StatsHTMLHandler enforces on
-// its "Connected sessions" table row count -- see
-// statsPageMaxSessions's own doc comment and capSessionsForDisplay
-// in statsui.go for the full rationale. 0/negative disables the cap
-// entirely (render everything).
-func (s *Server) SetStatsPageMaxSessions(max int) {
-	s.statsPageMaxSessions = max
-}
-
 // SetDebugLogger opts this Server (and every Session it creates) into
 // verbose [DEBUG]-tagged logging -- see internal/leaflib/debuglog.go's
 // doc comment and cmd/leaf-solo/main.go's -debug/LEAF_SOLO_DEBUG
@@ -354,7 +267,7 @@ func (s *Server) SetDebugLogger(d *leaflib.DebugLogger) {
 // SetNoShareTimeout opts this Server into the connection-hygiene
 // disconnect this feature's own brief describes: a session that
 // connects and never produces a single genuinely accepted share
-// (see Session.shareCount) within timeout of connecting gets
+// (see Session.ShareCount) within timeout of connecting gets
 // disconnected by a periodic sweep (runNoShareSweep) -- a huge
 // number of miners at real production scale connect and only ever
 // send periodic keepalived messages, never a real submit, wasting a
@@ -391,17 +304,6 @@ func (s *Server) SetNoShareTimeout(timeout time.Duration) {
 	s.startNoShareSweep()
 }
 
-// EnableAddressFlags opts this server into the real, manual ban/
-// forced-minimum-difficulty enforcement described on the addressFlags
-// field's own doc comment. cache should already have had Start called
-// on it (see cmd/leaf-solo/main.go) so it is serving a real, already-
-// polled snapshot by the time the first miner connection arrives;
-// EnableAddressFlags itself does not start any polling -- it only
-// wires an already-running Cache into this Server's enforcement path.
-func (s *Server) EnableAddressFlags(cache *addressflags.Cache) {
-	s.addressFlags = cache
-}
-
 // MetricsHandler returns the Prometheus /metrics HTTP handler if
 // EnableMetrics has been called, or a handler that responds 404
 // otherwise (rather than panicking a caller that wires it
@@ -425,14 +327,15 @@ func (s *Server) sessionSnapshots() []metrics.SessionSnapshot {
 	defer s.mu.RUnlock()
 	out := make([]metrics.SessionSnapshot, 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		addr := sess.Identity().Address
-		agent := sess.Identity().Agent
+		identity := sess.Identity()
+		addr := identity.Address
+		agent := identity.Agent
 		out = append(out, metrics.SessionSnapshot{
 			Address:    addr,
 			Agent:      agent,
-			RemoteIP:   metrics.RemoteIPOf(sess.mc.RemoteAddr()),
-			Difficulty: sess.currentDifficulty.Load(),
-			Hashrate:   leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt),
+			RemoteIP:   metrics.RemoteIPOf(sess.MC.RemoteAddr()),
+			Difficulty: sess.CurrentDifficulty.Load(),
+			Hashrate:   leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt),
 		})
 	}
 	return out
@@ -531,7 +434,7 @@ func (s *Server) runNoShareSweep() {
 // sweep: it takes a real, complete snapshot of every currently-live
 // session (RLock'd, mirroring sessionSnapshots' own convention
 // exactly) and, for each one that has NEVER produced a genuinely
-// accepted share (Session.shareCount.Load() == 0, incremented only
+// accepted share (Session.ShareCount.Load() == 0, incremented only
 // in finishSubmit AFTER real validation passes -- never for a
 // rejected/invalid submit) and has been connected longer than
 // s.noShareTimeout, closes it via the exact same mc.Close(...)
@@ -569,7 +472,7 @@ func (s *Server) sweepNoShareSessions() {
 	s.mu.RLock()
 	var stale []*Session
 	for _, sess := range s.sessions {
-		if sess.shareCount.Load() == 0 && nowT.Sub(sess.connectedAt) > s.noShareTimeout {
+		if sess.ShareCount.Load() == 0 && nowT.Sub(sess.ConnectedAt) > s.noShareTimeout {
 			stale = append(stale, sess)
 		}
 	}
@@ -577,8 +480,8 @@ func (s *Server) sweepNoShareSessions() {
 
 	for _, sess := range stale {
 		addr := sess.Identity().Address
-		s.logger.Printf("solo: disconnecting session %s (address %s): no share submitted within %s of connecting", sess.sessionID, addr, s.noShareTimeout)
-		_ = sess.mc.Close(fmt.Sprintf("no share submitted within %s of connecting", s.noShareTimeout))
+		s.logger.Printf("solo: disconnecting session %s (address %s): no share submitted within %s of connecting", sess.SessionID, addr, s.noShareTimeout)
+		_ = sess.MC.Close(fmt.Sprintf("no share submitted within %s of connecting", s.noShareTimeout))
 		s.recordConnectionError(metrics.ConnErrorNoShareTimeout)
 	}
 }
@@ -658,7 +561,37 @@ func resultLabel(accepted bool) string {
 // static value — a tip-triggered regeneration must not silently reset
 // a session's difficulty back to the starting value), and pushed to it
 // individually.
+func (s *Server) onJobCacheInvalidated() {
+	height, _, ok := s.jobManager.CurrentBest()
+	if !ok {
+		// Defensive: should not happen once a subscription has fired
+		// (setBest is always called before notify -- see job.go's
+		// InvalidateAll/adoptRelayedJob). Treated as a genuine
+		// height increase so an unknown-provenance invalidation can
+		// never be silently delayed by the floor -- mirrors
+		// direct.Server.debouncedInvalidateAndRepushJobs' own
+		// identical !ok branch, which likewise refuses to hold back
+		// a real repush over this.
+		s.invalidateAndRepushJobsAtHeight(true)
+		return
+	}
+
+	s.repushMu.Lock()
+	isHeightIncrease := !s.lastRepushSet || height > s.lastRepushHeight
+	if isHeightIncrease {
+		s.lastRepushHeight = height
+		s.lastRepushSet = true
+	}
+	s.repushMu.Unlock()
+
+	s.invalidateAndRepushJobsAtHeight(isHeightIncrease)
+}
+
 func (s *Server) invalidateAndRepushJobs() {
+	s.invalidateAndRepushJobsAtHeight(false)
+}
+
+func (s *Server) invalidateAndRepushJobsAtHeight(isHeightIncrease bool) {
 	s.mu.RLock()
 	sessions := make([]*Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
@@ -666,29 +599,13 @@ func (s *Server) invalidateAndRepushJobs() {
 	}
 	s.mu.RUnlock()
 	for _, sess := range sessions {
-		if !sess.loggedIn.Load() {
+		if !sess.LoggedIn.Load() {
 			continue
 		}
-		job, err := s.jobManager.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
-		if err != nil {
-			s.logger.Printf("solo: failed to regenerate job for session %s (job_key %s) after cache invalidation: %v", sess.sessionID, sess.JobKey(), err)
-			continue
+
+		if _, err := sess.DeliverJob(context.Background(), stratum.RepushKind(isHeightIncrease), nil); err != nil {
+			s.logger.Printf("solo: failed to regenerate job for session %s (job_key %s) after cache invalidation: %v", sess.SessionID, sess.JobKey(), err)
 		}
-		// BUG FIX (Alex, live production report: "we're sending
-		// duplicate jobs down the wire to RXT"): this callback fires
-		// on EVERY periodic RefreshInterval tick (default 30s) AND on
-		// tip movement, regardless of whether THIS session's own job
-		// actually changed. Skip the unsolicited push when it would be
-		// byte-for-byte identical (same job.ID AND same difficulty) to
-		// what this session was already handed — see
-		// Session.alreadyDelivered's doc comment for the real legacy
-		// reference (go-tari-sha3x-solo-stratum's checkForNewWork/
-		// SendNewJob, which only pushes when the tip has genuinely
-		// advanced past the miner's current job) this ports.
-		if sess.alreadyDelivered(job) {
-			continue
-		}
-		sess.pushJob(job)
 	}
 }
 
@@ -765,13 +682,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, startingDifficul
 	s.sessions[mc.ID()] = session
 	s.mu.Unlock()
 
-	s.debugLogger.Debugf("solo: connection accepted: session=%s remote=%s starting_difficulty=%d", session.sessionID, conn.RemoteAddr(), startingDifficulty)
+	s.debugLogger.Debugf("solo: connection accepted: session=%s remote=%s starting_difficulty=%d", session.SessionID, conn.RemoteAddr(), startingDifficulty)
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.sessions, mc.ID())
 		s.mu.Unlock()
-		s.debugLogger.Debugf("solo: connection closed: session=%s remote=%s", session.sessionID, conn.RemoteAddr())
+		s.debugLogger.Debugf("solo: connection closed: session=%s remote=%s", session.SessionID, conn.RemoteAddr())
 		_ = mc.Close("session ended")
 	}()
 
@@ -784,7 +701,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, startingDifficul
 	// goroutine exits on its own the moment mc.Context() is cancelled
 	// (connection closes, for any reason) — no explicit cleanup needed
 	// beyond that, and no other session's timer is affected.
-	go session.runVardiffLoop(mc.Context())
+	go session.RunVardiffLoop(mc.Context())
 
 	session.Run(mc.Context())
 }
@@ -840,7 +757,7 @@ type SessionStat struct {
 	EstimatedHashrate float64
 	// Relogins is this session's own real re-login count -- the
 	// live length of its bounded login-history ring
-	// (Session.loginHistory, see leaflib.LoginHistory's doc comment)
+	// (Session.LoginHistory, see leaflib.LoginHistory's doc comment)
 	// at snapshot time. 0 for the overwhelmingly common case of a
 	// session that has only ever logged in once. BRIEF.md's own
 	// minimum bar for stats-surface visibility ("full identity-
@@ -897,14 +814,15 @@ func (s *Server) Stats() Stats {
 	st.Sessions = make([]SessionStat, 0, len(s.sessions))
 
 	for _, sess := range s.sessions {
-		st.TotalShares += sess.shareCount.Load()
-		st.TotalBlocks += sess.blockCount.Load()
+		st.TotalShares += sess.ShareCount.Load()
+		st.TotalBlocks += sess.BlockCount.Load()
 
-		addr := sess.Identity().Address
-		worker := sess.Identity().Worker
-		agent := sess.Identity().Agent
-		remoteIP := metrics.RemoteIPOf(sess.mc.RemoteAddr())
-		diff := sess.currentDifficulty.Load()
+		identity := sess.Identity()
+		addr := identity.Address
+		worker := identity.Worker
+		agent := identity.Agent
+		remoteIP := metrics.RemoteIPOf(sess.MC.RemoteAddr())
+		diff := sess.CurrentDifficulty.Load()
 
 		if remoteIP != "" {
 			ipSet[remoteIP] = struct{}{}
@@ -915,22 +833,22 @@ func (s *Server) Stats() Stats {
 		diffs = append(diffs, diff)
 
 		remoteAddr := ""
-		if sess.mc.RemoteAddr() != nil {
-			remoteAddr = sess.mc.RemoteAddr().String()
+		if sess.MC.RemoteAddr() != nil {
+			remoteAddr = sess.MC.RemoteAddr().String()
 		}
-		hashrate := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+		hashrate := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 		st.Sessions = append(st.Sessions, SessionStat{
-			SessionID:         sess.sessionID,
+			SessionID:         sess.SessionID,
 			Address:           addr,
 			Worker:            worker,
 			Agent:             agent,
 			RemoteAddr:        remoteAddr,
-			ConnectedAt:       sess.connectedAt,
+			ConnectedAt:       sess.ConnectedAt,
 			CurrentDifficulty: diff,
-			ShareCount:        sess.shareCount.Load(),
-			BlockCount:        sess.blockCount.Load(),
+			ShareCount:        sess.ShareCount.Load(),
+			BlockCount:        sess.BlockCount.Load(),
 			EstimatedHashrate: hashrate,
-			Relogins:          sess.loginHistory.Len(),
+			Relogins:          sess.LoginHistory.Len(),
 		})
 		st.TotalEstimatedHashrate += hashrate
 	}

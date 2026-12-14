@@ -112,10 +112,10 @@ func TestStatsHTMLHandler_RendersGlobalHashrateCard(t *testing.T) {
 	if sess == nil {
 		t.Fatal("expected exactly one connected session after login")
 	}
-	sess.hashesAccumulated.Store(1000000)
-	sess.connectedAt = time.Now().Add(-100 * time.Second)
+	sess.HashesAccumulated.Store(1000000)
+	sess.ConnectedAt = time.Now().Add(-100 * time.Second)
 
-	expectedHz := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+	expectedHz := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 	wantFormatted := formatHashrate(expectedHz)
 	t.Logf("verification: EstimateHashrateHz(1000000, connectedAt=now-100s) = %v H/s; formatHashrate(...) = %q (expected ~10000 H/s / %q)", expectedHz, wantFormatted, "10.00 KH/s")
 

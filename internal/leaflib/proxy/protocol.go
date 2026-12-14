@@ -3,29 +3,28 @@ package proxy
 
 import (
 	"encoding/json"
-
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 )
 
 // Downstream (miner-facing) wire dialect: leaf-proxy's downstream
 // miners speak the EXACT SAME real Monero-family JSON-RPC 2.0 stratum
 // dialect leaf-solo's miners already do (login/getjob/submit,
 // LoginResponse/JobPush/ShareResponse/ErrorResponse envelopes — see
-// internal/leaflib/solo/protocol.go's own doc comment for the full
+// internal/leaflib/stratum/protocol.go's own doc comment for the full
 // wire-shape confirmation). There is nothing algo-specific about that
 // envelope/shape that differs for RandomX/XMR, so leaf-proxy directly
 // REUSES those types rather than redefining byte-identical structs —
 // see this package's session.go for where each is used.
 type (
-	Request       = solo.Request
-	LoginRequest  = solo.LoginRequest
-	SubmitRequest = solo.SubmitRequest
-	JobPayload    = solo.JobPayload
-	LoginResult   = solo.LoginResult
-	LoginResponse = solo.LoginResponse
-	JobPush       = solo.JobPush
-	ShareResponse = solo.ShareResponse
-	ErrorResponse = solo.ErrorResponse
+	Request       = stratum.Request
+	LoginRequest  = stratum.LoginRequest
+	SubmitRequest = stratum.SubmitRequest
+	JobPayload    = stratum.JobPayload
+	LoginResult   = stratum.LoginResult
+	LoginResponse = stratum.LoginResponse
+	JobPush       = stratum.JobPush
+	ShareResponse = stratum.ShareResponse
+	ErrorResponse = stratum.ErrorResponse
 )
 
 // Upstream (pool-facing) wire dialect: leaf-proxy is the STRATUM
@@ -33,8 +32,8 @@ type (
 // upstream.go's doc comment), emulating an "advanced" XMR-Node-Proxy
 // mining client to a real upstream Monero-family pool
 // (pool.supportxmr.com). The outbound envelope (id/jsonrpc/method/
-// params) is the identical JSON-RPC 2.0 shape as solo.Request, so
-// UpstreamClient constructs outbound requests using solo.Request
+// params) is the identical JSON-RPC 2.0 shape as stratum.Request, so
+// UpstreamClient constructs outbound requests using stratum.Request
 // directly (see upstream.go). The INBOUND shapes below are genuinely
 // different from solo's own miner-facing LoginResponse/JobPush
 // (confirmed from the real reference, lib/xmr.js's
@@ -45,7 +44,7 @@ type (
 // pool-side equivalent) — these are NOT interchangeable structs
 // despite superficially similar field names like "blob"/"height"/
 // "job_id"/"seed_hash", so they are defined here rather than
-// shoehorned into solo.JobPayload.
+// shoehorned into stratum.JobPayload.
 
 // UpstreamJobPayload is the real upstream pool job object shape,
 // ported field-for-field from lib/xmr.js's
@@ -149,11 +148,11 @@ type UpstreamJobPush struct {
 //	    poolNonce: job.poolNonce
 //	});
 //
-// This is a genuinely different shape from solo.SubmitRequest (which
+// This is a genuinely different shape from stratum.SubmitRequest (which
 // additionally carries a session "id" and, for C29, a "pow" cycle —
 // neither of which exists on this upstream-facing submit)... EXCEPT
 // for "id" itself, which DOES belong here too, for a different
-// reason than solo.SubmitRequest's: proxy.js's own sendData wrapper
+// reason than stratum.SubmitRequest's: proxy.js's own sendData wrapper
 // (~line 240-258) injects `params.id = this.id` into the params of
 // EVERY outbound message sent after a successful login — this is not
 // specific to submit, it is generic post-login plumbing that submit

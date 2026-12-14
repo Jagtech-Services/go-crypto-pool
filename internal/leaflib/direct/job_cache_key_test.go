@@ -163,8 +163,8 @@ func TestDirectTwoSessionsWithCollidingXNGetDistinctJobs(t *testing.T) {
 	if sessA.XN() != sessB.XN() {
 		t.Fatalf("setup failure: the two sessions did NOT collide on xn (%q vs %q)", sessA.XN(), sessB.XN())
 	}
-	if sessA.sessionID == sessB.sessionID {
-		t.Fatalf("setup failure: expected two genuinely distinct sessions, both have sessionID %q", sessA.sessionID)
+	if sessA.SessionID == sessB.SessionID {
+		t.Fatalf("setup failure: expected two genuinely distinct sessions, both have sessionID %q", sessA.SessionID)
 	}
 
 	// The fix: identical xn, genuinely distinct job-cache keys...
@@ -182,11 +182,11 @@ func TestDirectTwoSessionsWithCollidingXNGetDistinctJobs(t *testing.T) {
 
 	// ... backed by two distinct *solo.Job values, i.e. two separate
 	// usedNonces sets.
-	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.currentDifficulty.Load())
+	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session A): %v", err)
 	}
-	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.currentDifficulty.Load())
+	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session B): %v", err)
 	}

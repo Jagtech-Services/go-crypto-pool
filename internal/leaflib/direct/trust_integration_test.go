@@ -80,7 +80,7 @@ func TestDirectSessionRXTTrustedShareSkipsRealRandomXValidation(t *testing.T) {
 	h.server.mu.RLock()
 	var sess *Session
 	for _, s := range h.server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			sess = s
 			break
 		}

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	"log"
 	"net"
 	"net/http"
@@ -40,10 +41,11 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/cfgfile"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/direct"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/legacytransport"
 	monerozmq "github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/monero/zmq"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/transport"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/transport/backlog"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
@@ -84,7 +86,7 @@ type config struct {
 	// randomxQueueSize mirrors cmd/leaf-solo's own identical field
 	// exactly -- see that file's doc comment for the full rationale
 	// (DefaultAsyncValidationQueueSize's own doc comment in
-	// internal/leaflib/solo/asyncvalidation.go).
+	// internal/leaflib/workpool/pool.go).
 	randomxQueueSize int
 
 	// jobFetchWorkers is CLOSE-WAIT-production-incident fix's own
@@ -392,7 +394,7 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.coin, "coin", envOr("LEAF_DIRECT_COIN", "tari"), "which coin/PoW family this leaf-direct process serves: tari (default, unchanged behavior) or a coin ticker from internal/coinprofile.Registry (xmr, arq, xeq, grft, sfx, zeph, sal -- case-insensitive). \"monero\" is a backward-compatible alias for \"xmr\" in its exact existing merge-mine (ALGO_RXM) behavior; see -standalone to run non-merge-mined XMR instead. An unregistered ticker fails fast at startup. Env: LEAF_DIRECT_COIN")
 	flag.BoolVar(&cfg.standalone, "standalone", envOr("LEAF_DIRECT_STANDALONE", "false") == "true", "only meaningful for -coin=xmr/monero: when true, runs standalone (non-merge-mined) XMR (poolpb.Algo_ALGO_XMR) against -monerod-url instead of the default Tari-merge-mined ALGO_RXM behavior. No effect for -coin=tari or any other registered coin ticker (already always standalone). Env: LEAF_DIRECT_STANDALONE (\"true\" to enable)")
 	flag.StringVar(&cfg.monerodURL, "monerod-url", envOr("LEAF_DIRECT_MONEROD_URL", ""), "real monerod-JSON-RPC-compatible base URL (e.g. http://148.163.90.157:28081). REQUIRED when -coin resolves to any monerod-family coin; ignored for -coin=tari. Env: LEAF_DIRECT_MONEROD_URL")
-	flag.StringVar(&cfg.mergeMineChains, "merge-mine-chains", envOr("LEAF_DIRECT_MERGE_MINE_CHAINS", ""), "comma-separated NAME:auxid pairs naming every merge-mined chain this leaf should ALSO check the same PoW submission against, on top of the primary chain -- only meaningful for -coin=monero, ignored for -coin=tari. auxid is the aux-chain identifier a merge-mining proxy's own submit_block response tags that chain's aux_chain_data entry with (see internal/leaflib/solo.AuxChainResult's doc comment; Tari's own real minotari_merge_mining_proxy convention, confirmed live, is \"xtr\"). Empty (default) disables merge-mine-chain checking entirely -- this leaf then behaves exactly as it did before this feature existed. Example: 'TARI:xtr'. A future deployment could configure more than one entry (comma-separated) without a code change. Env: LEAF_DIRECT_MERGE_MINE_CHAINS")
+	flag.StringVar(&cfg.mergeMineChains, "merge-mine-chains", envOr("LEAF_DIRECT_MERGE_MINE_CHAINS", ""), "comma-separated NAME:auxid pairs naming every merge-mined chain this leaf should ALSO check the same PoW submission against, on top of the primary chain -- only meaningful for -coin=monero, ignored for -coin=tari. auxid is the aux-chain identifier a merge-mining proxy's own submit_block response tags that chain's aux_chain_data entry with (see internal/leaflib/jobs.AuxChainResult's doc comment; Tari's own real minotari_merge_mining_proxy convention, confirmed live, is \"xtr\"). Empty (default) disables merge-mine-chain checking entirely -- this leaf then behaves exactly as it did before this feature existed. Example: 'TARI:xtr'. A future deployment could configure more than one entry (comma-separated) without a code change. Env: LEAF_DIRECT_MERGE_MINE_CHAINS")
 	flag.BoolVar(&cfg.trustEnabled, "trust-enabled", envOr("LEAF_DIRECT_TRUST_ENABLED", "false") == "true", "enable the real, legacy-ported probabilistic RandomX-validation-skip mechanism for RXT/RXM shares (see internal/leaflib/solo/trust.go) -- mirrors leaf-solo's identical flag exactly. Disabled by default. REAL-MONEY RISK (DISPATCH_BRIEF.md, 2026-09-10): unlike leaf-solo (no share table/backend/payouts, and this mechanism has since been removed there entirely), a leaf-direct share that skips validation here still reaches the real backend's payout accounting on the miner's own claimed value, with no cryptographic re-check by this leaf -- see internal/leaflib/direct.Server.EnableTrust's doc comment for the full risk framing. A deliberate trust-for-throughput tradeoff, not a free feature. Env: LEAF_DIRECT_TRUST_ENABLED (\"true\" to enable)")
 	flag.IntVar(&cfg.trustThreshold, "trust-threshold", envOrInt("LEAF_DIRECT_TRUST_THRESHOLD", 0), "real trust-ramp threshold gate -- 0/unset uses the documented default (10). Env: LEAF_DIRECT_TRUST_THRESHOLD")
 	flag.IntVar(&cfg.trustPenalty, "trust-penalty", envOrInt("LEAF_DIRECT_TRUST_PENALTY", 0), "real trust-ramp penalty gate, re-armed after any rejected share -- 0/unset uses the documented default (30). Env: LEAF_DIRECT_TRUST_PENALTY")
@@ -407,7 +409,7 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.poolType, "pool-type", envOr("LEAF_DIRECT_POOL_TYPE", ""), "real pool payout model stamped onto every share/block forwarded to the backend: pplns|pps|prop|solo. REQUIRED UNCONDITIONALLY, even when -legacy-mode=true -- legacytransport derives the actual outgoing legacy PoolType from this value (see requiredFieldsError's doc comment). Env: LEAF_DIRECT_POOL_TYPE")
 	flag.IntVar(&cfg.poolID, "pool-id", envOrInt("LEAF_DIRECT_POOL_ID", 0), "real, static, operator-assigned pool-server-source identifier stamped onto every share/block forwarded to the backend (see internal/proto/share.proto's Share.pool_id doc comment). REQUIRED, must be > 0, when -legacy-mode=false. Not required (and has no effect) when -legacy-mode=true -- legacytransport uses its own separate -legacy-pool-id instead (see requiredFieldsError's doc comment). Env: LEAF_DIRECT_POOL_ID")
 	flag.StringVar(&cfg.randomXServiceURL, "randomx-service-url", envOr("LEAF_DIRECT_RANDOMX_SERVICE_URL", "http://127.0.0.1:39093"), "RandomX-verification HTTP daemon address (only consulted when -algo=rxt). Env: LEAF_DIRECT_RANDOMX_SERVICE_URL")
-	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("LEAF_DIRECT_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this leaf's found blocks on-chain). Left unset (the default), a per-algo default is computed instead: supportxtm-sha3x / supportxtm-c29 / supportxtm-rxt / supportxtm-rxm, based on -algo/-coin -- see resolveCoinbaseExtraTag. When set, this value is used verbatim, overriding the per-algo default. Truncated to solo.MaxCoinbaseExtraTagLen bytes if longer. Env: LEAF_DIRECT_COINBASE_EXTRA_TAG")
+	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("LEAF_DIRECT_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this leaf's found blocks on-chain). Left unset (the default), a per-algo default is computed instead: supportxtm-sha3x / supportxtm-c29 / supportxtm-rxt / supportxtm-rxm, based on -algo/-coin -- see resolveCoinbaseExtraTag. When set, this value is used verbatim, overriding the per-algo default. Truncated to jobs.MaxCoinbaseExtraTagLen bytes if longer. Env: LEAF_DIRECT_COINBASE_EXTRA_TAG")
 
 	flag.Uint64Var(&cfg.startingDifficulty, "starting-difficulty", envOrUint64("LEAF_DIRECT_STARTING_DIFFICULTY", 10000), "starting share difficulty for a newly-connected session. Env: LEAF_DIRECT_STARTING_DIFFICULTY")
 	flag.StringVar(&cfg.portsRaw, "ports", envOr("LEAF_DIRECT_PORTS", ""), "comma-separated list of address:difficulty[:desc][:tls] port tiers, e.g. '0.0.0.0:4444:1000:sha3x-plain,0.0.0.0:4443:1000:sha3x-tls:tls' (first entry plain, second entry same difficulty on a different port with TLS enabled). The optional trailing ':tls' marker (case-insensitive) enables the shared self-signed TLS listener for that ONE port tier only -- see -tls-cert-file/-tls-key-file/-tls-cert-persist-path. When unset, -listen-address/-starting-difficulty are used as a single implicit tier (plain, no TLS). Fully backward-compatible: any entry without a trailing ':tls' field parses exactly as before. Env: LEAF_DIRECT_PORTS")
@@ -722,12 +724,12 @@ func applyConfigFile(cfg *config) error {
 	return nil
 }
 
-func resolvePorts(cfg config) ([]solo.PortConfig, error) {
+func resolvePorts(cfg config) ([]stratum.PortConfig, error) {
 	if strings.TrimSpace(cfg.portsRaw) == "" {
-		return []solo.PortConfig{{Address: cfg.listenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "default"}}, nil
+		return []stratum.PortConfig{{Address: cfg.listenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "default"}}, nil
 	}
 	entries := strings.Split(cfg.portsRaw, ",")
-	ports := make([]solo.PortConfig, 0, len(entries))
+	ports := make([]stratum.PortConfig, 0, len(entries))
 	for i, raw := range entries {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -745,7 +747,7 @@ func resolvePorts(cfg config) ([]solo.PortConfig, error) {
 	return ports, nil
 }
 
-func parsePortEntry(raw string) (solo.PortConfig, error) {
+func parsePortEntry(raw string) (stratum.PortConfig, error) {
 	fields := strings.Split(raw, ":")
 
 	// Strip an optional trailing ":tls" marker FIRST, before any of
@@ -761,7 +763,7 @@ func parsePortEntry(raw string) (solo.PortConfig, error) {
 	}
 
 	if len(fields) < 2 {
-		return solo.PortConfig{}, errors.New(`expected "address:difficulty", "address:difficulty:desc", or either with a trailing ":tls"`)
+		return stratum.PortConfig{}, errors.New(`expected "address:difficulty", "address:difficulty:desc", or either with a trailing ":tls"`)
 	}
 	var (
 		addressFields []string
@@ -774,21 +776,21 @@ func parsePortEntry(raw string) (solo.PortConfig, error) {
 	} else if len(fields) >= 3 {
 		difficulty, err = strconv.ParseUint(fields[len(fields)-2], 10, 64)
 		if err != nil {
-			return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+			return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 		}
 		addressFields = fields[:len(fields)-2]
 		desc = fields[len(fields)-1]
 	} else {
-		return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+		return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 	}
 	address := strings.Join(addressFields, ":")
 	if address == "" {
-		return solo.PortConfig{}, errors.New("address portion is empty")
+		return stratum.PortConfig{}, errors.New("address portion is empty")
 	}
 	if difficulty == 0 {
-		return solo.PortConfig{}, errors.New("difficulty must be > 0")
+		return stratum.PortConfig{}, errors.New("difficulty must be > 0")
 	}
-	return solo.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
+	return stratum.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
 }
 
 func envOr(key, def string) string {
@@ -1245,24 +1247,24 @@ func main() {
 	// reconfigured leaf-direct's actual on-chain attribution tag is
 	// directly verifiable from its own startup logs.
 	coinbaseExtraTagStr := resolveCoinbaseExtraTag(cfg)
-	coinbaseExtraTag := solo.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(cfg))
+	coinbaseExtraTag := jobs.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(cfg))
 	logger.Printf("coinbase-extra tag: %q (%d bytes)", string(coinbaseExtraTag), len(coinbaseExtraTag))
 
 	// Real coin-conditional NodeClient construction. For -coin=tari
 	// (default), this is direct.NewNodeClient's own real
 	// per-call-injectable GRPC client (unchanged). For -coin=monero,
-	// this is solo.NewMoneroNodeClient -- the SAME real implementation
+	// this is jobs.NewMoneroNodeClient -- the SAME real implementation
 	// leaf-solo uses, satisfying the identical coin-agnostic
-	// solo.NodeClient interface direct.NodeClient also implements, so
+	// jobs.NodeClient interface direct.NodeClient also implements, so
 	// JobManager/Server/session.go's handleSubmit are unaffected by
 	// which one gets constructed here.
-	var node solo.NodeClient
+	var node jobs.NodeClient
 	if isMoneroFamilyCoin(cfg.coin) {
 		if coinTicker == "xmr" && !cfg.standalone {
 			logger.Printf("NOTE: for RXM/merge-mining revenue, -monerod-url must point at a local minotari_merge_mining_proxy listener, NOT raw monerod -- pointing at raw monerod mines Monero-only with zero Tari merge-mine revenue")
 		}
 		logger.Printf("connecting to monerod-compatible daemon (-coin=%s) at %s", cfg.coin, cfg.monerodURL)
-		moneroNode := solo.NewMoneroNodeClient(cfg.monerodURL)
+		moneroNode := jobs.NewMoneroNodeClient(cfg.monerodURL)
 		// instance ID: this leaf's own real, per-process
 		// disambiguator stamped into every coinbase's reserved
 		// region (ReservedOffset+4:+8) -- see MoneroNodeClient.
@@ -1292,7 +1294,7 @@ func main() {
 	// Constructed BEFORE JobManager (below) so the SAME *relay.Relay
 	// (one shared *nats.Conn for both the found-block AND template
 	// relay streams -- see relay.go's own doc comment) can be threaded
-	// into solo.JobManagerConfig.Relay at construction time.
+	// into jobs.JobManagerConfig.Relay at construction time.
 	blockRelay := relay.NewRelay(relay.Config{
 		URL: cfg.relayNATSURL, Subject: cfg.relaySubject, TemplateSubject: cfg.templateRelaySubject, Logger: logger,
 		Username: cfg.relayNATSUsername, Password: cfg.relayNATSPassword,
@@ -1305,7 +1307,7 @@ func main() {
 		logger.Printf("NATS relay disabled (LEAF_DIRECT_RELAY_NATS_URL is empty) -- complete no-op, never required for correctness")
 	}
 
-	jobManager := solo.NewJobManager(solo.JobManagerConfig{
+	jobManager := jobs.NewJobManager(jobs.JobManagerConfig{
 		Node: node, PayoutAddress: cfg.payoutAddress, Algo: resolveAlgo(cfg),
 		StaticDifficulty: ports[0].Difficulty, RefreshInterval: cfg.refreshInterval,
 		TipPollInterval: cfg.tipPollInterval, JobMaxAge: cfg.jobMaxAge, Logger: logger,
@@ -1326,7 +1328,7 @@ func main() {
 	// started above), it is purely an additional, faster trigger
 	// running alongside it.
 	if isMoneroFamilyCoin(cfg.coin) && cfg.moneroZMQURL != "" {
-		zmqClient := monerozmq.NewClient(cfg.moneroZMQURL, func() { jobManager.InvalidateAll(solo.TemplateSourceLocal) }, logger)
+		zmqClient := monerozmq.NewClient(cfg.moneroZMQURL, func() { jobManager.InvalidateAll(jobs.TemplateSourceLocal) }, logger)
 		go zmqClient.Start(ctx)
 		logger.Printf("real monerod ZMQ fast-invalidation trigger enabled at %s (topic %q)", cfg.moneroZMQURL, monerozmq.TopicNewBlock)
 	} else if cfg.moneroZMQURL != "" {
@@ -1338,7 +1340,7 @@ func main() {
 	})
 
 	validators := validator.NewRegistry(cfg.randomXServiceURL)
-	vardiffCfg := solo.VardiffConfig{
+	vardiffCfg := leaflib.VardiffConfig{
 		MinDifficulty: cfg.minDifficulty, MaxDifficulty: cfg.maxDifficulty,
 		TargetTime: cfg.vardiffTargetTime, RetargetInterval: cfg.vardiffInterval,
 	}
@@ -1490,7 +1492,7 @@ func main() {
 	defer server.Shutdown()
 
 	if cfg.trustEnabled {
-		trustCfg := solo.TrustConfig{
+		trustCfg := stratum.TrustConfig{
 			Enabled:   true,
 			Threshold: cfg.trustThreshold,
 			Penalty:   cfg.trustPenalty,
@@ -1506,7 +1508,7 @@ func main() {
 	// construction already applies this), not a hardcoded literal 8;
 	// an operator who wants a different fixed count can still get one
 	// via -randomx-workers. Queue size DEFAULTS to
-	// solo.DefaultAsyncValidationQueueSize(workers) (max(256,
+	// workpool.DefaultAsyncValidationQueueSize(workers) (max(256,
 	// workers*16)) -- scales with the pool's own real worker count
 	// instead of the old flat 256 literal; an operator who wants a
 	// different fixed queue size can still get one via
@@ -1675,7 +1677,7 @@ func main() {
 	var wg sync.WaitGroup
 	for i, ln := range listeners {
 		wg.Add(1)
-		go func(ln net.Listener, port solo.PortConfig) {
+		go func(ln net.Listener, port stratum.PortConfig) {
 			defer wg.Done()
 			errCh <- server.Serve(ctx, ln, port)
 		}(ln, ports[i])

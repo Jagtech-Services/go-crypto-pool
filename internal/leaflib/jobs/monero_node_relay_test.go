@@ -1,11 +1,12 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
 	"context"
 	"testing"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -108,14 +109,14 @@ func TestMoneroNodeClient_RelayTemplateRoundTrip(t *testing.T) {
 	}
 
 	// TemplateData must be a genuinely usable, independent
-	// *moneroTemplateData (e.g. for a subsequent BuildCandidateBlock
+	// *MoneroTemplateData (e.g. for a subsequent BuildCandidateBlock
 	// call on the receiving side), not a reused pointer into the
 	// sending side's own job.
-	reconstructedData, ok := reconstructedJob.TemplateData.(*moneroTemplateData)
+	reconstructedData, ok := reconstructedJob.TemplateData.(*MoneroTemplateData)
 	if !ok || reconstructedData == nil {
-		t.Fatalf("reconstructed job.TemplateData is not a populated *moneroTemplateData (got %T)", reconstructedJob.TemplateData)
+		t.Fatalf("reconstructed job.TemplateData is not a populated *MoneroTemplateData (got %T)", reconstructedJob.TemplateData)
 	}
-	originalData := originalJob.TemplateData.(*moneroTemplateData)
+	originalData := originalJob.TemplateData.(*MoneroTemplateData)
 	if reconstructedData.NonceOffset != originalData.NonceOffset {
 		t.Errorf("reconstructed NonceOffset = %d, want %d (re-derived, should still match the same real blob's own nonce offset)", reconstructedData.NonceOffset, originalData.NonceOffset)
 	}
@@ -151,7 +152,7 @@ func TestMoneroNodeClient_JobFromTemplateBytes_MalformedBytes(t *testing.T) {
 
 	t.Run("truncated blob (nonce offset walks off the end)", func(t *testing.T) {
 		// A valid-JSON, non-empty payload whose "blobs" are far too
-		// short for parseMoneroBlockHeaderNonceOffset to walk past
+		// short for ParseMoneroBlockHeaderNonceOffset to walk past
 		// major_version/minor_version/timestamp/prev_id.
 		short := `{"hashing_blob":"AQID","template_blob":"AQID"}`
 		job, err := client.JobFromTemplateBytes([]byte(short), poolpb.Algo_ALGO_RXM)
@@ -167,7 +168,7 @@ func TestMoneroNodeClient_JobFromTemplateBytes_MalformedBytes(t *testing.T) {
 // TestMoneroNodeClient_TemplateBytesForRelay_NeverErrorsOnBenignInputs
 // confirms TemplateBytesForRelay's documented "never an error, only
 // (nil, nil)" contract for a nil job and for a job whose TemplateData
-// isn't a *moneroTemplateData at all (a nil interface, or a
+// isn't a *MoneroTemplateData at all (a nil interface, or a
 // Tari-shaped TemplateData by mistake).
 func TestMoneroNodeClient_TemplateBytesForRelay_NeverErrorsOnBenignInputs(t *testing.T) {
 	client := &MoneroNodeClient{}
@@ -193,11 +194,11 @@ func TestMoneroNodeClient_TemplateBytesForRelay_NeverErrorsOnBenignInputs(t *tes
 	})
 
 	t.Run("wrong-coin TemplateData (Tari-shaped, by mistake)", func(t *testing.T) {
-		// Any non-*moneroTemplateData value is sufficient to exercise
+		// Any non-*MoneroTemplateData value is sufficient to exercise
 		// the type-assertion failure branch -- a plain string stands
 		// in for "some other coin's real TemplateData type" without
 		// this test needing to import the Tari-generated package.
-		data, err := client.TemplateBytesForRelay(&Job{Algo: poolpb.Algo_ALGO_RXM, TemplateData: "not-a-moneroTemplateData"})
+		data, err := client.TemplateBytesForRelay(&Job{Algo: poolpb.Algo_ALGO_RXM, TemplateData: "not-a-MoneroTemplateData"})
 		if err != nil {
 			t.Fatalf("expected a nil error for mismatched TemplateData, got %v", err)
 		}
@@ -308,7 +309,7 @@ func TestMoneroNodeClient_JobFromTemplateBytes_RejectsNonMoneroFamilyAlgo(t *tes
 
 	receivingClient := &MoneroNodeClient{}
 	for _, algo := range []poolpb.Algo{poolpb.Algo_ALGO_RXT, poolpb.Algo_ALGO_SHA3X, poolpb.Algo_ALGO_C29, poolpb.Algo_ALGO_UNSPECIFIED} {
-		if IsMoneroFamilyAlgo(algo) {
+		if stratum.IsMoneroFamilyAlgo(algo) {
 			t.Fatalf("test premise violated: %v is considered Monero-family", algo)
 		}
 		if _, err := receivingClient.JobFromTemplateBytes(relayBytes, algo); err == nil {

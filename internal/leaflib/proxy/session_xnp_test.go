@@ -72,10 +72,9 @@ func asLegacyProxy(p JobPayload) legacyProxyJobPayload {
 // s.Identity().Agent/s.jobs/s.lastDelivered*, none of which need a
 // real connection.
 func newProxyXNPTestSession(agent string) *Session {
-	s := &Session{
-		jobs: leaflib.NewJobHistory[*Job](defaultProxySessionJobHistorySize),
-	}
-	s.identity.Store(&leaflib.MinerIdentity{Agent: agent})
+	s := &Session{}
+	s.Jobs = leaflib.NewJobHistory[*Job](defaultProxySessionJobHistorySize)
+	s.Ident.Store(&leaflib.MinerIdentity{Agent: agent})
 	return s
 }
 
@@ -406,12 +405,12 @@ func TestProxyJobPayloadXNPDifficultyReachesTheRealWireOnLoginAndPush(t *testing
 	// the harness's configured cfg.TargetTime (30):
 	// (600000/90)*10 = 66660, which does not hit the 1.5x step
 	// clamp (50000*1.5 = 75000) at all.
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
@@ -596,7 +595,7 @@ func TestProxyHandleSubmitIgnoresDownstreamClaimedNonces(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	job, ok := sess.ownJob(loginResp.Result.Job.JobID)
+	job, ok := sess.OwnJob(loginResp.Result.Job.JobID)
 	if !ok {
 		t.Fatalf("could not find the issued job %q in the session's own history", loginResp.Result.Job.JobID)
 	}

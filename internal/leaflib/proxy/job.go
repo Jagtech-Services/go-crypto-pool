@@ -278,46 +278,19 @@ func (jm *JobManager) EnableDevFee(devFeeSource TemplateSource, selector func(ti
 	jm.devFeeSelect = selector
 }
 
-// currentTemplateJobIDForRoute reports the current job_id of whichever
-// connection route identifies (RoutePrimary -> jm.source, RouteDevFee
-// -> jm.devFeeSource) WITHOUT allocating a new Job or burning any
-// worker-/pool-nonce — a pure, side-effect-free read, mirroring XNP's
-// own getJob() check of `activeBlockTemplate.id` (lib/xmr.js) before
-// deciding whether miner.cachedJob can be reused. Returns ("", false)
-// if that connection has no template yet (some pool dialects never
-// publish job_id at all either — confirmed possible, see
-// UpstreamJobPayload.JobID's own omitempty tag) — Session.currentJob
-// treats that identically to "cannot cache" and falls through to
-// NextJob, which will itself return ErrNoUpstreamTemplate if there is
-// truly no template anywhere yet.
-//
-// This is Session.currentJob's per-session job cache's (session.go)
-// dev-fee-aware validation primitive: it lets that cache check a
-// cached Job against the SAME connection it was actually minted from
-// — never the other one, which matters because the primary and
-// dev-fee connections' own upstream templates change completely
-// independently of each other. A route of RouteDevFee when
-// jm.devFeeSource is nil (should not happen in practice: NextJob
-// never tags a Job RouteDevFee unless devFeeSource was non-nil at
-// mint time) falls back to the primary source, the same fail-safe
-// direction every other dev-fee fault-isolation fallback in this file
-// takes.
-func (jm *JobManager) currentTemplateJobIDForRoute(route UpstreamRoute) (id string, ok bool) {
-	source := jm.source
+// currentTemplateForRoute selects the same connection that minted the
+// cached job. A pool may reuse its job ID across template generations.
+func (jm *JobManager) currentTemplateForRoute(route UpstreamRoute) *WorkerTemplate {
 	if route == RouteDevFee && jm.devFeeSource != nil {
-		source = jm.devFeeSource
+		return jm.devFeeSource.CurrentTemplate()
 	}
-	t := source.CurrentTemplate()
-	if t == nil {
-		return "", false
-	}
-	return t.JobID, true
+	return jm.source.CurrentTemplate()
 }
 
 // currentTargetDiffForRoute reports the current upstream pool's own
 // published target_diff for whichever connection route identifies
 // (RoutePrimary -> jm.source, RouteDevFee -> jm.devFeeSource) --
-// mirrors currentTemplateJobIDForRoute exactly (same pure,
+// mirrors currentTemplateForRoute exactly (same pure,
 // side-effect-free read, same route-resolution/fail-safe-to-primary
 // rule -- see that method's doc comment), just surfacing
 // WorkerTemplate.TargetDiff instead of JobID.
@@ -330,7 +303,7 @@ func (jm *JobManager) currentTemplateJobIDForRoute(route UpstreamRoute) (id stri
 // against a stale/wrong number. Returns (0, false) if that connection
 // has no template yet -- handleLogin treats that identically to "no
 // pool diff known yet, don't invent one" and skips the cap entirely,
-// exactly like currentTemplateJobIDForRoute's own ok==false/
+// exactly like currentTemplateForRoute's own ok==false/
 // templateJobID=="" callers already do for the job-caching decision.
 func (jm *JobManager) currentTargetDiffForRoute(route UpstreamRoute) (diff uint64, ok bool) {
 	source := jm.source
@@ -500,3 +473,9 @@ func newRandomHexID() (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
+
+func (j *Job) DeliveryKey() (id string, difficulty uint64) {
+	return j.ID, j.StaticDifficulty
+}
+
+func (j *Job) IssuedAt() time.Time { return j.CreatedAt }

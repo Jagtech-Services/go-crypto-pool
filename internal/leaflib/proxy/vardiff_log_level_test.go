@@ -75,7 +75,7 @@ func (b *syncBuffer) Reset() {
 // unparseable-message-at-level-0 test already uses in this package"),
 // mirroring log_level_test.go's exact pattern.
 //
-// Drives a real retarget via sess.maybeRetarget() directly (same
+// Drives a real retarget via sess.MaybeRetarget() directly (same
 // pattern forced_min_difficulty_test.go already uses): connectedAt is
 // backdated well past RetargetInterval, and hashesAccumulated is left
 // at its zero-value default, so leaflib.ComputeRetarget's decay
@@ -109,7 +109,7 @@ func retargetLogLevelHarness(t *testing.T, level int, debugEnabled bool) (*harne
 	// connSeconds age gate in maybeRetarget never blocks this call,
 	// and leave hashesAccumulated at 0 so ComputeRetarget's decay
 	// branch deterministically reports changed=true.
-	sess.connectedAt = time.Now().Add(-time.Hour)
+	sess.ConnectedAt = time.Now().Add(-time.Hour)
 
 	buf.Reset() // discard any login-time logging noise unrelated to this assertion
 
@@ -139,7 +139,7 @@ func TestMaybeRetarget_RetargetLog_SuppressedAtLogLevelZero(t *testing.T) {
 	_, c, sess, buf := retargetLogLevelHarness(t, 0, false)
 	done := drainJobPushes(c)
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
 	_ = c.client.Close()
 	<-done
@@ -153,7 +153,7 @@ func TestMaybeRetarget_RetargetLog_LoggedAtLogLevelOne(t *testing.T) {
 	_, c, sess, buf := retargetLogLevelHarness(t, 1, false)
 	done := drainJobPushes(c)
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
 	_ = c.client.Close()
 	<-done
@@ -173,7 +173,7 @@ func TestMaybeRetarget_RetargetLog_LoggedAtLogLevelTwo(t *testing.T) {
 	_, c, sess, buf := retargetLogLevelHarness(t, 2, true)
 	done := drainJobPushes(c)
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
 	_ = c.client.Close()
 	<-done

@@ -43,10 +43,10 @@
 //   - BlockMessage.BlockData's wire format for every Monero-family
 //     algo is CLOSED: internal/leaflib/direct/session.go's ALGO_RXM/
 //     ALGO_XMR/etc block-find branch now publishes the raw,
-//     already-nonce-patched solo.MoneroCandidate.TemplateBlob bytes
+//     already-nonce-patched jobs.MoneroCandidate.TemplateBlob bytes
 //     (see that file's handleSubmit doc comment), and this binary's
 //     own handleFoundBlock (daemon.go) decodes that back into a
-//     *solo.MoneroCandidate and resubmits it via NodeClient.SubmitBlock
+//     *jobs.MoneroCandidate and resubmits it via NodeClient.SubmitBlock
 //     -- mirroring the Tari path exactly.
 //
 // OPEN DESIGN QUESTIONS still remaining:
@@ -61,9 +61,9 @@
 // templateDataForJob doc comment) is CLOSED for both coin families --
 // Tari via proto.Marshal(*tari_generated.GetNewBlockResult), Monero-
 // family via NodeClient.TemplateBytesForRelay(job) (the SAME
-// solo.NodeClient method leaf-direct's own relay-template-adoption
+// jobs.NodeClient method leaf-direct's own relay-template-adoption
 // feature already uses), producing the richer moneroRelayTemplateWire
-// JSON struct solo.MoneroNodeClient.JobFromTemplateBytes expects --
+// JSON struct jobs.MoneroNodeClient.JobFromTemplateBytes expects --
 // NOT the raw, unconverted RawTemplateBlob bytes this branch
 // previously hand-rolled, which was a real, confirmed-in-production
 // wire-format incompatibility with every leaf-direct-Monero consumer
@@ -82,9 +82,9 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/cfgfile"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	monerozmq "github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/monero/zmq"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -138,7 +138,7 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.monerodURL, "monerod-url", envOr("RELAY_NODE_MONEROD_URL", ""), "real monerod-JSON-RPC-compatible base URL (e.g. http://148.163.90.157:28081), no trailing slash or /json_rpc suffix required. REQUIRED when -coin=monero. For -algo=rxm, this must point at a local minotari_merge_mining_proxy listener, NOT raw monerod (mirrors leaf-solo/leaf-direct's identical -monerod-url convention and warning -- pointing at raw monerod for -algo=rxm would mine Monero-only with zero Tari merge-mine revenue). For -algo=xmr, point this at raw monerod directly. Ignored for -coin=tari. Env: RELAY_NODE_MONEROD_URL")
 	flag.StringVar(&cfg.moneroZMQURL, "monero-zmq-url", envOr("RELAY_NODE_MONERO_ZMQ_URL", ""), "real monerod ZMQ endpoint (e.g. tcp://127.0.0.1:28082) for an ADDITIONAL, faster tip-poll trigger on top of the existing -poll-interval baseline (see internal/leaflib/monero/zmq). Empty (default) disables this entirely -- a complete no-op. Ignored for -coin=tari. Env: RELAY_NODE_MONERO_ZMQ_URL")
 
-	flag.StringVar(&cfg.payoutAddress, "payout-address", envOr("RELAY_NODE_PAYOUT_ADDRESS", ""), "payout address passed to every GetBlockTemplate call -- REQUIRED by solo.NodeClient's interface contract even though this daemon does no payouts of its own (see this binary's own doc comment for the explicit, unresolved real-address-convention design question). Env: RELAY_NODE_PAYOUT_ADDRESS")
+	flag.StringVar(&cfg.payoutAddress, "payout-address", envOr("RELAY_NODE_PAYOUT_ADDRESS", ""), "payout address passed to every GetBlockTemplate call -- REQUIRED by jobs.NodeClient's interface contract even though this daemon does no payouts of its own (see this binary's own doc comment for the explicit, unresolved real-address-convention design question). Env: RELAY_NODE_PAYOUT_ADDRESS")
 	flag.StringVar(&cfg.network, "network", envOr("RELAY_NODE_NETWORK", "testnet"), "network tag stamped on every published/matched relay message: mainnet|testnet. Env: RELAY_NODE_NETWORK")
 	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("RELAY_NODE_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this instance's fetched templates on-chain -- only meaningful for -coin=tari, ignored for -coin=monero). Left unset (the default), a per-algo default is computed: relay-node-rxt / relay-node-c29 / relay-node-sha3x. Env: RELAY_NODE_COINBASE_EXTRA_TAG")
 
@@ -365,17 +365,17 @@ func main() {
 		logger.Fatal("-poll-interval/RELAY_NODE_POLL_INTERVAL must be > 0")
 	}
 
-	var node solo.NodeClient
+	var node jobs.NodeClient
 	switch coin {
 	case coinTari:
 		if cfg.nodeGRPCAddress == "" {
 			logger.Fatal("-node-grpc-address/LEAF_NODE_GRPC_ADDRESS is required for -coin=tari")
 		}
 		coinbaseExtraTagStr := resolveCoinbaseExtraTag(cfg, algo)
-		coinbaseExtraTag := solo.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(algo))
+		coinbaseExtraTag := jobs.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(algo))
 		logger.Printf("coinbase-extra tag: %q (%d bytes)", string(coinbaseExtraTag), len(coinbaseExtraTag))
 		logger.Printf("connecting to Tari base node GRPC at %s", cfg.nodeGRPCAddress)
-		tariNode, err := solo.NewGRPCNodeClient(cfg.nodeGRPCAddress, coinbaseExtraTag)
+		tariNode, err := jobs.NewGRPCNodeClient(cfg.nodeGRPCAddress, coinbaseExtraTag)
 		if err != nil {
 			logger.Fatalf("failed to construct Tari node client for %s: %v", cfg.nodeGRPCAddress, err)
 		}
@@ -388,7 +388,7 @@ func main() {
 			logger.Printf("NOTE: for RXM/merge-mining revenue, -monerod-url must point at a local minotari_merge_mining_proxy listener, NOT raw monerod")
 		}
 		logger.Printf("connecting to monerod-compatible daemon at %s", cfg.monerodURL)
-		node = solo.NewMoneroNodeClient(cfg.monerodURL)
+		node = jobs.NewMoneroNodeClient(cfg.monerodURL)
 	}
 
 	if cfg.moneroZMQURL != "" && coin != coinMonero {

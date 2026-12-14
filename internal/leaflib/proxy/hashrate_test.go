@@ -118,7 +118,7 @@ func TestSessionStat_EstimatedHashrateIsPopulatedAndConsistent(t *testing.T) {
 		t.Fatalf("expected EstimatedHashrate > 0 after %d real accepted shares (hashesAccumulated should be %d*StaticDifficulty), got %v", shares, shares, got.EstimatedHashrate)
 	}
 
-	wantHz := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+	wantHz := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 	// Tolerance-based, not exact-equality: got.EstimatedHashrate was
 	// computed inside Stats() a moment before this second,
 	// independent EstimateHashrateHz call above -- both divide by
@@ -132,7 +132,7 @@ func TestSessionStat_EstimatedHashrateIsPopulatedAndConsistent(t *testing.T) {
 	// same-call sum).
 	relDiff := (got.EstimatedHashrate - wantHz) / wantHz
 	if relDiff < -0.05 || relDiff > 0.05 {
-		t.Errorf("Sessions[0].EstimatedHashrate = %v, want approximately leaflib.EstimateHashrateHz(hashesAccumulated=%d, connectedAt=%v) = %v (relative diff %v exceeds 5%% tolerance)", got.EstimatedHashrate, sess.hashesAccumulated.Load(), sess.connectedAt, wantHz, relDiff)
+		t.Errorf("Sessions[0].EstimatedHashrate = %v, want approximately leaflib.EstimateHashrateHz(hashesAccumulated=%d, connectedAt=%v) = %v (relative diff %v exceeds 5%% tolerance)", got.EstimatedHashrate, sess.HashesAccumulated.Load(), sess.ConnectedAt, wantHz, relDiff)
 	}
 }
 
@@ -155,10 +155,10 @@ func TestStatsHTMLHandler_RendersGlobalHashrateCardAndEstHashrateColumn(t *testi
 	if sess == nil {
 		t.Fatal("expected exactly one connected session after login")
 	}
-	sess.hashesAccumulated.Store(1000000)
-	sess.connectedAt = time.Now().Add(-100 * time.Second)
+	sess.HashesAccumulated.Store(1000000)
+	sess.ConnectedAt = time.Now().Add(-100 * time.Second)
 
-	expectedHz := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+	expectedHz := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 	wantFormatted := formatHashrate(expectedHz)
 	t.Logf("verification: EstimateHashrateHz(1000000, connectedAt=now-100s) = %v H/s; formatHashrate(...) = %q (expected ~10000 H/s / %q)", expectedHz, wantFormatted, "10.00 KH/s")
 

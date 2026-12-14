@@ -1,14 +1,14 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -18,15 +18,7 @@ import (
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
-// TestParseMoneroBlockHeaderNonceOffset_RealFixture asserts the real
-// varint-walking nonce-offset parser against a genuine
-// blockhashing_blob captured from an actual live monerod
-// get_block_template call this session (148.163.90.157:28081,
-// testnet) — NOT synthetic/hand-crafted test data. This is the single
-// most important test in this file: it is the thing that catches the
-// exact class of bug a hardcoded "offset 39" constant would eventually
-// introduce (see monero_node.go's package doc comment and
-// github.com/monero-project/monero/issues/3302).
+// Exercise varint-based offset calculation on a recorded Monero testnet header.
 func TestParseMoneroBlockHeaderNonceOffset_RealFixture(t *testing.T) {
 	const blobHex = "1010c3f4a4d4062d5456c2d3d54707336bc352fc9910c8adbd586603439b548fca04de64c1973d00000000936c23078acfd28dc0b307b8a2e63eb4eef27681ebb63f9ec67f09b8e3b59cef01"
 	const wantPrevIDHex = "2d5456c2d3d54707336bc352fc9910c8adbd586603439b548fca04de64c1973d"
@@ -38,9 +30,9 @@ func TestParseMoneroBlockHeaderNonceOffset_RealFixture(t *testing.T) {
 		t.Fatalf("decoding fixture hex: %v", err)
 	}
 
-	offset, err := parseMoneroBlockHeaderNonceOffset(blob)
+	offset, err := ParseMoneroBlockHeaderNonceOffset(blob)
 	if err != nil {
-		t.Fatalf("parseMoneroBlockHeaderNonceOffset: %v", err)
+		t.Fatalf("ParseMoneroBlockHeaderNonceOffset: %v", err)
 	}
 	if offset != wantOffset {
 		t.Fatalf("nonce offset = %d, want %d", offset, wantOffset)
@@ -80,7 +72,7 @@ func TestParseMoneroBlockHeaderNonceOffset_RealFixture(t *testing.T) {
 // readTestUvarint is a tiny local re-derivation (deliberately NOT
 // calling binary.Uvarint directly, so this test doesn't just assert
 // "the parser agrees with itself") of the same LEB128 decode, used
-// purely to independently cross-check parseMoneroBlockHeaderNonceOffset's
+// purely to independently cross-check ParseMoneroBlockHeaderNonceOffset's
 // intermediate byte-accounting above.
 func readTestUvarint(t *testing.T, b []byte, offset int) (uint64, int) {
 	t.Helper()
@@ -116,7 +108,7 @@ func TestParseMoneroBlockHeaderNonceOffset_VariableLengthTimestamp(t *testing.T)
 
 	// Small timestamp: encodes in exactly 1 varint byte (< 0x80).
 	shortBlob := buildTestMoneroHeader(t, 16, 16, 5, prevID, nonce)
-	shortOffset, err := parseMoneroBlockHeaderNonceOffset(shortBlob)
+	shortOffset, err := ParseMoneroBlockHeaderNonceOffset(shortBlob)
 	if err != nil {
 		t.Fatalf("parse (short timestamp): %v", err)
 	}
@@ -128,7 +120,7 @@ func TestParseMoneroBlockHeaderNonceOffset_VariableLengthTimestamp(t *testing.T)
 	// Large timestamp: 1787378243 encodes in 5 varint bytes (same
 	// magnitude as the real live fixture above).
 	longBlob := buildTestMoneroHeader(t, 16, 16, 1787378243, prevID, nonce)
-	longOffset, err := parseMoneroBlockHeaderNonceOffset(longBlob)
+	longOffset, err := ParseMoneroBlockHeaderNonceOffset(longBlob)
 	if err != nil {
 		t.Fatalf("parse (long timestamp): %v", err)
 	}
@@ -168,55 +160,17 @@ func encodeTestUvarint(v uint64) []byte {
 	return buf
 }
 
-// moneroTestnetDaemon is the real, live testnet monerod this session
-// confirmed reachable and used for every real fixture in this file.
-const moneroTestnetDaemon = "148.163.90.157:28081"
-
-// moneroTestnetDaemonURL is moneroTestnetDaemon as a full base URL, for
-// NewMoneroNodeClient.
-const moneroTestnetDaemonURL = "http://" + moneroTestnetDaemon
-
-// syntheticTestnetAddress is a syntactically-valid (correct base58
-// encoding + correct 4-byte Keccak-256 checksum + correct testnet
-// public-address network byte, 0x35) Monero testnet address built for
-// this test session — its spend/view "public keys" are random bytes,
-// NOT real curve points, but monerod's get_block_template only
-// validates the address's own encoding/checksum/network-byte to pick a
-// miner-tx destination; it does not require the keys to be valid
-// curve points to build a template around them. Confirmed working
-// against the real live daemon this session (see the real
-// get_block_template round-trip in TestMoneroNodeClient_RealDaemonRoundTrip
-// below).
+// This synthetic address has valid testnet encoding and random public keys.
 const syntheticTestnetAddress = "9tvbsnp9XjUNeDkhsC9JQ7Eh8naZeS6YNFsMbi1oaym83M1FhSjoyToiy2T1F7fSE6MXws1Wypo4XfECHuzqKw7XBMMwQ5e"
 
-// dialMoneroTestnetDaemon reports whether the real testnet daemon is
-// currently reachable, gating the real-daemon test below exactly the
-// way rxt_real_daemon_test.go gates its own real-randomx-service test
-// (skip, don't fail, on unreachability — a real external dependency
-// being briefly unreachable is not this test suite's bug to report as
-// a failure).
-func dialMoneroTestnetDaemon(t *testing.T) {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", moneroTestnetDaemon, 3*time.Second)
-	if err != nil {
-		t.Skipf("no monero testnet daemon reachable at %s, skipping real end-to-end test: %v", moneroTestnetDaemon, err)
-	}
-	_ = conn.Close()
-}
-
-// TestMoneroNodeClient_RealDaemonRoundTrip is this file's real,
-// non-mocked, live-daemon integration test against
-// 148.163.90.157:28081: a genuine get_block_template call, real
-// varint-based nonce-offset parsing of THAT call's own real blob
-// (whatever the real current offset happens to be — not assumed to
-// still be 39), real nonce-patching (with real before/after bytes
-// logged), and a real submit_block call with a deliberately-wrong
-// nonce, confirming the real, documented rejection shape
-// ({"error":{"code":-6,"message":"Wrong block blob"}}).
+// This opt-in test fetches a template and checks that the selected testnet
+// daemon rejects a candidate with an incorrect nonce.
 func TestMoneroNodeClient_RealDaemonRoundTrip(t *testing.T) {
-	dialMoneroTestnetDaemon(t)
-
-	client := NewMoneroNodeClient(moneroTestnetDaemonURL)
+	addr := os.Getenv("MONERO_TESTNET_DAEMON")
+	if addr == "" {
+		t.Skip("set MONERO_TESTNET_DAEMON=host:port to run the live testnet test")
+	}
+	client := NewMoneroNodeClient("http://" + addr)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -236,9 +190,9 @@ func TestMoneroNodeClient_RealDaemonRoundTrip(t *testing.T) {
 	if job.Height == 0 {
 		t.Fatalf("GetBlockTemplate returned height 0")
 	}
-	data, ok := job.TemplateData.(*moneroTemplateData)
+	data, ok := job.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
-		t.Fatalf("job.TemplateData is not a populated *moneroTemplateData (got %T)", job.TemplateData)
+		t.Fatalf("job.TemplateData is not a populated *MoneroTemplateData (got %T)", job.TemplateData)
 	}
 
 	t.Logf("real live get_block_template: height=%d difficulty=%d nonce_offset=%d hashing_blob=%s",
@@ -250,7 +204,7 @@ func TestMoneroNodeClient_RealDaemonRoundTrip(t *testing.T) {
 	// above: whatever the real current offset is for THIS real call
 	// (it need not be 39 — that's the entire point), the parser must
 	// derive it correctly and consistently.
-	independentOffset, err := parseMoneroBlockHeaderNonceOffset(data.HashingBlob)
+	independentOffset, err := ParseMoneroBlockHeaderNonceOffset(data.HashingBlob)
 	if err != nil {
 		t.Fatalf("independently re-parsing nonce offset: %v", err)
 	}
@@ -368,16 +322,16 @@ func asMoneroRPCError(err error, target **moneroRPCError) bool {
 }
 
 // TestMoneroDifficultyFromHash_KnownValues exercises
-// moneroDifficultyFromHash against hand-computable edge cases (rather
+// MoneroDifficultyFromHash against hand-computable edge cases (rather
 // than only ever going through a real daemon-derived hash), including
 // its documented all-zero-hash error and a real known
 // hash-to-difficulty computation cross-checked with math/big directly
 // in this test (independent of the implementation under test).
 func TestMoneroDifficultyFromHash_KnownValues(t *testing.T) {
-	if _, err := moneroDifficultyFromHash(nil); err == nil {
+	if _, err := MoneroDifficultyFromHash(nil); err == nil {
 		t.Fatalf("expected an error for a nil hash")
 	}
-	if _, err := moneroDifficultyFromHash(make([]byte, 32)); err == nil {
+	if _, err := MoneroDifficultyFromHash(make([]byte, 32)); err == nil {
 		t.Fatalf("expected an error for an all-zero hash")
 	}
 
@@ -385,9 +339,9 @@ func TestMoneroDifficultyFromHash_KnownValues(t *testing.T) {
 	// 2^256-1 clamped to MaxUint64.
 	hash := make([]byte, 32)
 	hash[0] = 0x01
-	diff, err := moneroDifficultyFromHash(hash)
+	diff, err := MoneroDifficultyFromHash(hash)
 	if err != nil {
-		t.Fatalf("moneroDifficultyFromHash: %v", err)
+		t.Fatalf("MoneroDifficultyFromHash: %v", err)
 	}
 	if diff != ^uint64(0) {
 		t.Fatalf("difficulty for LE-value-1 hash = %d, want MaxUint64 (clamped)", diff)
@@ -398,9 +352,9 @@ func TestMoneroDifficultyFromHash_KnownValues(t *testing.T) {
 	// 2^256 / 0xFFFFFFFF, which is >> MaxUint64, so still clamped.
 	hash2 := make([]byte, 32)
 	hash2[0], hash2[1], hash2[2], hash2[3] = 0xFF, 0xFF, 0xFF, 0xFF
-	diff2, err := moneroDifficultyFromHash(hash2)
+	diff2, err := MoneroDifficultyFromHash(hash2)
 	if err != nil {
-		t.Fatalf("moneroDifficultyFromHash: %v", err)
+		t.Fatalf("MoneroDifficultyFromHash: %v", err)
 	}
 	if diff2 != ^uint64(0) {
 		t.Fatalf("difficulty for small LE hash = %d, want MaxUint64 (clamped)", diff2)
@@ -409,9 +363,9 @@ func TestMoneroDifficultyFromHash_KnownValues(t *testing.T) {
 	// A "large" hash (all 0xFF, i.e. LE value = 2^256-1, the max
 	// possible hash) should map to the smallest real difficulty, 1.
 	maxHash := bytes.Repeat([]byte{0xFF}, 32)
-	diff3, err := moneroDifficultyFromHash(maxHash)
+	diff3, err := MoneroDifficultyFromHash(maxHash)
 	if err != nil {
-		t.Fatalf("moneroDifficultyFromHash: %v", err)
+		t.Fatalf("MoneroDifficultyFromHash: %v", err)
 	}
 	if diff3 != 1 {
 		t.Fatalf("difficulty for max-value hash = %d, want 1", diff3)
@@ -431,15 +385,15 @@ func TestMoneroNodeClient_GetBlockTemplate_RejectsWrongAlgo(t *testing.T) {
 
 // TestMoneroNodeClient_BuildCandidateBlock_RejectsWrongTemplateType
 // confirms BuildCandidateBlock refuses a job whose TemplateData isn't
-// a *moneroTemplateData (e.g. a Tari job accidentally routed to a
-// MoneroNodeClient), mirroring tariBuildCandidateBlock's own equivalent
+// a *MoneroTemplateData (e.g. a Tari job accidentally routed to a
+// MoneroNodeClient), mirroring BuildTariCandidateBlock's own equivalent
 // type-assertion guard.
 func TestMoneroNodeClient_BuildCandidateBlock_RejectsWrongTemplateType(t *testing.T) {
 	client := NewMoneroNodeClient("http://127.0.0.1:1")
 	job := &Job{Algo: poolpb.Algo_ALGO_RXM, TemplateData: "not a monero template"}
 	_, _, err := client.BuildCandidateBlock(job, 0, SubmitProof{})
 	if err == nil {
-		t.Fatalf("expected an error for a non-*moneroTemplateData job")
+		t.Fatalf("expected an error for a non-*MoneroTemplateData job")
 	}
 }
 

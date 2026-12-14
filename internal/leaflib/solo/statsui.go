@@ -153,7 +153,7 @@ type statsPageData struct {
 	AddressCapped    bool
 	// HideRemoteAddress, when true, omits the "Remote address"
 	// column (both header and per-session value) from the rendered
-	// stats page entirely -- set from Server.hideRemoteAddress (see
+	// stats page entirely -- set from Server.HideRemoteAddress (see
 	// SetHideRemoteAddress) so public-facing deployments can avoid
 	// exposing remote miner IPs on a page anyone can load. Rendering
 	// nothing at all is deliberately preferred over rendering an
@@ -202,15 +202,15 @@ func formatHashrate(hz float64) string {
 func (s *Server) StatsHTMLHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := s.Stats()
-		shown, truncated := capSessionsForDisplay(st.Sessions, s.statsPageMaxSessions)
+		shown, truncated := capSessionsForDisplay(st.Sessions, s.StatsPageMaxSessions)
 		data := statsPageData{
 			GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
 			Stats:                st,
 			MaxAddressLabels:     s.maxAddressLabels,
 			AddressCapped:        len(st.MinersByAddress) > 0 && st.MinersByAddress[len(st.MinersByAddress)-1].Address == "other",
-			HideRemoteAddress:    s.hideRemoteAddress.Load(),
+			HideRemoteAddress:    s.HideRemoteAddress.Load(),
 			ShownSessions:        shown,
-			StatsPageMaxSessions: s.statsPageMaxSessions,
+			StatsPageMaxSessions: s.StatsPageMaxSessions,
 			SessionsCapped:       truncated,
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

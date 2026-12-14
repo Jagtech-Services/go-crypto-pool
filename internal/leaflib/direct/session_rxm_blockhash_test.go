@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-xmr-lib/support"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
@@ -459,5 +460,76 @@ func TestDirectResolveMoneroBlockHash_NoResolverConfigured(t *testing.T) {
 	}
 	if hash != "" {
 		t.Fatalf("expected an empty hash alongside the error, got %q", hash)
+	}
+}
+
+// Test the fallback with a complete public template. The abbreviated
+// template in moneroDirectMockDaemon deliberately covers a failed parse.
+func TestMissingIDUsesSubmittedCandidate(t *testing.T) {
+	tpl := newFakeDirectMoneroXNPNodeClient(t)
+	daemon := &moneroDirectMockDaemon{height: 42, difficulty: 1000}
+	daemon.setBlockID("")
+	mock := daemon.handler(t)
+	ids := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var req struct {
+			Method string
+			Params json.RawMessage
+		}
+		if err = json.Unmarshal(body, &req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "get_block_template":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":"0","result":{"height":42,"difficulty":1000,"status":"OK","blockhashing_blob":"%x","blocktemplate_blob":"%x","reserved_offset":%d,"seed_hash":"%x","prev_hash":"%x"}}`, tpl.hashingBlob, tpl.rawTemplate, tpl.reservedOffset, bytes.Repeat([]byte{2}, 32), bytes.Repeat([]byte{3}, 32))
+			return
+		case "submit_block":
+			var params []string
+			if err = json.Unmarshal(req.Params, &params); err != nil || len(params) != 1 {
+				t.Errorf("submit_block parameters: %v", err)
+				return
+			}
+			block, err := support.ParseBlockFromTemplateBlob(params[0])
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			id, err := support.GetBlockID(block)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ids <- hex.EncodeToString(id[:])
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		mock(w, r)
+	}))
+	defer srv.Close()
+	h := newDirectRXMBlockFindHarness(t, srv, 1)
+	m := h.server.EnableMetrics("test", 0)
+	sid, xn := directLoginRXM(t, h)
+	jobID := directCurrentJobIDForSession(t, h, xn)
+	h.send(solo.Request{ID: 52, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{ID: sid, JobID: jobID, Nonce: "01000000", Result: moneroDirectClaimedTinyResult})})
+	resp := h.recvShareResponse()
+	if resp.Error != nil || resp.Result == nil || resp.Result.Status != "OK" {
+		t.Fatalf("share response %+v", resp)
+	}
+	waitForBlockCount(t, h.transport, 1)
+	select {
+	case want := <-ids:
+		if got := h.transport.blockAt(0).GetHash(); got != want {
+			t.Errorf("forwarded %q, submitted %q", got, want)
+		}
+	default:
+		t.Fatal("no submission")
+	}
+	if daemon.headerCalls.Load() != 0 || testutil.ToFloat64(m.DirectBlockHashUnresolvedTotal) != 0 {
+		t.Fatal("a complete candidate should resolve without further RPCs")
 	}
 }

@@ -130,9 +130,10 @@ func assertXNPDifficultyFields(t *testing.T, got solo.JobPayload, wantDifficulty
 // sufficient to exercise jobPayload in isolation — mirrors
 // solo package's own identical helper (protocol_xnp_test.go).
 func newXNPTestSession(agent string, xn string) *Session {
-	s := &Session{jobs: leaflib.NewJobHistory[*solo.Job](0)}
+	s := &Session{}
+	s.Jobs = leaflib.NewJobHistory[*solo.Job](0)
 	s.xn.Store(xn)
-	s.identity.Store(&leaflib.MinerIdentity{Agent: agent})
+	s.Ident.Store(&leaflib.MinerIdentity{Agent: agent})
 	return s
 }
 

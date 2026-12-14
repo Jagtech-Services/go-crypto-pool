@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package stratum
 
 // PortConfig describes one stratum "port tier": a single listen
 // address paired with the starting share difficulty that every miner

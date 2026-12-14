@@ -1,16 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-//
-// Package solo implements the leaf-solo vertical slice: a miner-facing
-// TCP protocol (see protocol.go/session.go), a coin-agnostic
-// NodeClient/Job/JobManager pipeline (this file + job.go) with a real
-// Tari base-node GRPC implementation (GRPCNodeClient, below) and a
-// real Monero daemon JSON-RPC implementation (monero_node.go), and
-// wiring (server.go) that ties both to the already-merged
-// internal/leaflib.ConnectionManager and
-// internal/leaflib/validator.SHA3XValidator/RandomXValidator. There is
-// no backend connection in this mode — see cmd/leaf-solo/main.go's doc
-// comment.
-package solo
+package jobs
 
 import (
 	"context"
@@ -27,6 +16,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/Jagtech-Services/go-tari-lib/v3/nodeGRPC"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/moneroblob"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
@@ -53,6 +43,10 @@ type SubmitProof struct {
 	// hash is re-derived by the validator from the header+nonce
 	// instead of trusted from the miner).
 	ResultHex string
+
+	// XNP shares carry both proxy nonces. Zero is a valid nonce.
+	WorkerNonce *uint32
+	PoolNonce   *uint32
 }
 
 // NodeClient is the coin-agnostic set of block-source operations
@@ -199,7 +193,7 @@ func TariPowDataFromJob(job *Job) []byte {
 // a patched COPY, leaving job/job.TemplateData untouched.
 //
 // Returns an error if job.TemplateData does not hold a real
-// *moneroTemplateData (i.e. this is not actually a Monero job) so
+// *MoneroTemplateData (i.e. this is not actually a Monero job) so
 // callers can distinguish "not applicable" from "applicable but
 // malformed" exactly like TariPowDataFromJob's nil-vs-error contract
 // for Tari's RXT.
@@ -215,11 +209,11 @@ func MoneroHashingBlobForSubmit(job *Job, nonce uint64) ([]byte, error) {
 	if job == nil {
 		return nil, fmt.Errorf("solo: MoneroHashingBlobForSubmit: nil job")
 	}
-	data, ok := job.TemplateData.(*moneroTemplateData)
+	data, ok := job.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
-		return nil, fmt.Errorf("solo: MoneroHashingBlobForSubmit: job.TemplateData does not hold a real *moneroTemplateData (algo %v)", job.Algo)
+		return nil, fmt.Errorf("solo: MoneroHashingBlobForSubmit: job.TemplateData does not hold a real *MoneroTemplateData (algo %v)", job.Algo)
 	}
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(data.HashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(data.HashingBlob)
 	if err != nil {
 		return nil, fmt.Errorf("solo: monero: re-parsing nonce offset for RandomX verification blob: %w", err)
 	}
@@ -287,7 +281,7 @@ func convertRawTemplateBlobToHashingBlob(blobHex string) ([]byte, error) {
 // reservedOffset+16 does not fit within len(raw) — covers both the
 // +8 and +12 four-byte writes.
 func patchMoneroXNPReservedOffsets(raw []byte, reservedOffset int, workerNonce, poolNonce uint32) ([]byte, error) {
-	if reservedOffset+16 > len(raw) {
+	if reservedOffset <= 0 || reservedOffset > len(raw)-16 {
 		return nil, fmt.Errorf("reserved_offset %d + 16 exceeds raw template blob length %d", reservedOffset, len(raw))
 	}
 	buf := make([]byte, len(raw))
@@ -365,7 +359,7 @@ func MoneroHashingBlobForXNPSubmit(job *Job, nonce uint64, workerNonce, poolNonc
 	// monero_node.go) for why re-parsing keeps this function
 	// self-contained and correct even if that invariant ever changes
 	// upstream.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(hashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(hashingBlob)
 	if err != nil {
 		return nil, fmt.Errorf("solo: MoneroHashingBlobForXNPSubmit: parsing nonce offset from re-derived hashing blob: %w", err)
 	}
@@ -602,7 +596,7 @@ func (c *GRPCNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress str
 	if err != nil {
 		return nil, err
 	}
-	return tariJobFromResult(result, algo)
+	return TariJobFromResult(result, algo)
 }
 
 // buildCoinbaseExtra combines this instance's configured
@@ -621,7 +615,7 @@ func (c *GRPCNodeClient) buildCoinbaseExtra() []byte {
 	return coinbaseExtra
 }
 
-// tariJobFromResult builds a coin-agnostic *Job from a real Tari
+// TariJobFromResult builds a coin-agnostic *Job from a real Tari
 // GetNewBlockResult — shared by GRPCNodeClient here and reusable (by
 // package copy, following this codebase's own established
 // duplicate-small-helpers-across-packages convention — see
@@ -642,14 +636,14 @@ func (c *GRPCNodeClient) buildCoinbaseExtra() []byte {
 // merely APPEARED safe because BlockHash happens to change almost
 // every GetNewBlockTemplateWithCoinbases call (coinbase-extra is
 // randomized per call, see buildCoinbaseExtra), which is an
-// incidental side effect, not a designed guarantee. newRandomHexID
+// incidental side effect, not a designed guarantee. leaflib.NewRandomHexID
 // (the same helper proxy/job.go's JobManager.NextJob already uses)
 // has no such reliance.
-func tariJobFromResult(result *tari_generated.GetNewBlockResult, algo poolpb.Algo) (*Job, error) {
+func TariJobFromResult(result *tari_generated.GetNewBlockResult, algo poolpb.Algo) (*Job, error) {
 	if result == nil || result.GetBlock() == nil || result.GetBlock().GetHeader() == nil {
-		return nil, fmt.Errorf("solo: GetBlockTemplate returned an incomplete result")
+		return nil, fmt.Errorf("jobs: GetBlockTemplate returned an incomplete result")
 	}
-	id, err := newRandomHexID()
+	id, err := leaflib.NewRandomHexID()
 	if err != nil {
 		return nil, fmt.Errorf("solo: generating random job id: %w", err)
 	}
@@ -683,33 +677,33 @@ func (c *GRPCNodeClient) GetTipInfo(ctx context.Context) (uint64, error) {
 // implementation that owns the Tari-shaped template data, not in the
 // coin-agnostic session/wire-handling layer.
 func (c *GRPCNodeClient) BuildCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (uint64, any, error) {
-	return tariBuildCandidateBlock(job, nonce, proof)
+	return BuildTariCandidateBlock(job, nonce, proof)
 }
 
-// tariBuildCandidateBlock is BuildCandidateBlock's real implementation,
+// BuildTariCandidateBlock is BuildCandidateBlock's real implementation,
 // factored out so both GRPCNodeClient (production) and this package's
 // own test doubles (job_test.go's fakeNodeClient) exercise the exact
 // same real difficulty/candidate-construction logic — a fake NodeClient
 // that reimplemented a SHADOW of this logic would defeat the point of
 // session-level regression tests.
-func tariBuildCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (diff uint64, candidate any, err error) {
+func BuildTariCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (diff uint64, candidate any, err error) {
 	result, ok := job.TemplateData.(*tari_generated.GetNewBlockResult)
 	if !ok || result == nil || result.GetBlock() == nil {
-		return 0, nil, fmt.Errorf("solo: job.TemplateData does not hold a real Tari GetNewBlockResult with a populated Block (algo %v)", job.Algo)
+		return 0, nil, fmt.Errorf("jobs: job.TemplateData does not hold a real Tari GetNewBlockResult with a populated Block (algo %v)", job.Algo)
 	}
 	switch job.Algo {
 	case poolpb.Algo_ALGO_C29:
-		diff, err = validator.C29Difficulty(proof.Cycle, c29SubmitEdgeBits)
+		diff, err = validator.C29Difficulty(proof.Cycle, C29SubmitEdgeBits)
 		if err != nil {
 			return 0, nil, err
 		}
-		return diff, cloneBlockWithC29Proof(result.GetBlock(), nonce, proof.Cycle), nil
+		return diff, leaflib.CloneBlockWithC29Proof(result.GetBlock(), nonce, proof.Cycle, C29SubmitEdgeBits, validator.C29EdgePacking), nil
 	case poolpb.Algo_ALGO_RXT:
 		hashBytes, hexErr := hex.DecodeString(proof.ResultHex)
 		if hexErr != nil {
-			return 0, nil, fmt.Errorf("solo: rxt claimed result hash is not valid hex: %w", hexErr)
+			return 0, nil, fmt.Errorf("jobs: rxt claimed result hash is not valid hex: %w", hexErr)
 		}
-		diff, err = rxtLittleEndianDifficulty(hashBytes)
+		diff, err = leaflib.RXTLittleEndianDifficulty(hashBytes)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -718,10 +712,10 @@ func tariBuildCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (diff ui
 		// (pow_algo=RandomXT, whatever pow_data the base node already
 		// populated it with) is left exactly as fetched; only
 		// Header.Nonce is mutated, same as SHA3X/cloneBlockWithNonce.
-		return diff, cloneBlockWithNonce(result.GetBlock(), nonce), nil
+		return diff, leaflib.CloneBlockWithNonce(result.GetBlock(), nonce), nil
 	default:
 		diff = validator.SHA3XHeaderDiff(nonce, job.Header)
-		return diff, cloneBlockWithNonce(result.GetBlock(), nonce), nil
+		return diff, leaflib.CloneBlockWithNonce(result.GetBlock(), nonce), nil
 	}
 }
 
@@ -753,7 +747,7 @@ func (c *GRPCNodeClient) SubmitBlock(ctx context.Context, candidate any) error {
 // misdirect the coinbase), which is what this error/these two stubs
 // remain scoped to. leaf-solo never wires a non-nil Relay into
 // JobManagerConfig in practice (see cmd/leaf-solo/main.go), so this
-// path is never actually exercised there — but solo.NodeClient's
+// path is never actually exercised there — but jobs.NodeClient's
 // interface still requires both methods to exist so GRPCNodeClient
 // keeps satisfying it.
 var errRelayTemplateAdoptionNotSupported = errors.New("solo: relay template adoption not supported for leaf-solo")

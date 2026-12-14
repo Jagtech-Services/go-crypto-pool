@@ -158,13 +158,14 @@ func assertXNPDifficultyFields(t *testing.T, got JobPayload, wantDifficulty uint
 // newXNPTestSession builds a minimal, directly-constructed *Session
 // sufficient to exercise jobPayload in isolation (no real
 // ManagedConnection/Server/net.Pipe harness needed — jobPayload itself
-// only touches s.recordJob's own bookkeeping fields, s.xn, and
+// only touches s.RecordJob's own bookkeeping fields, s.xn, and
 // s.Identity().Agent). agent mirrors what handleLogin already stores
-// via s.identity.Store(...) at real login time.
+// via s.Ident.Store(...) at real login time.
 func newXNPTestSession(agent string, xn string) *Session {
-	s := &Session{jobs: leaflib.NewJobHistory[*Job](0)}
+	s := &Session{}
+	s.Jobs = leaflib.NewJobHistory[*Job](0)
 	s.xn.Store(xn)
-	s.identity.Store(&leaflib.MinerIdentity{Agent: agent})
+	s.Ident.Store(&leaflib.MinerIdentity{Agent: agent})
 	return s
 }
 
