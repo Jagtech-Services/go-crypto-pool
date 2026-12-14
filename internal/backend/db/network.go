@@ -231,6 +231,30 @@ func (r *Repository) NetworkStatsSince(ctx context.Context, algo, network string
 	return s, nil
 }
 
+// ChainTipHeight returns recent chain evidence for share retention. The
+// poller normally samples once a minute. After an hour without a successful
+// sample (one default retention cycle), pause drops until polling recovers.
+// Use the sample timestamp even if an older sample was written recently.
+func (r *Repository) ChainTipHeight(ctx context.Context, algo, network string) (int64, bool, error) {
+	if err := ValidateAlgo(algo); err != nil {
+		return 0, false, err
+	}
+	if err := ValidateNetwork(network); err != nil {
+		return 0, false, err
+	}
+	var height int64
+	err := r.pool.QueryRow(ctx, `SELECT height FROM network_state
+		WHERE algo = $1 AND network = $2
+		  AND polled_at BETWEEN now() - interval '1 hour' AND now()`, algo, network).Scan(&height)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("db: reading chain tip for %s/%s: %w", algo, network, err)
+	}
+	return height, true, nil
+}
+
 // CurrentNetworkDifficulty returns the real chain's own current
 // difficulty for (algo, network) as last recorded by
 // internal/backend/networkpoller's independent poll loop in

@@ -3,6 +3,9 @@ package retention
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +15,8 @@ import (
 
 // fakeRepo is an in-memory Repository test double.
 type fakeRepo struct {
+	tips       map[string]int64 // key: algo/network
+	tipErr     map[string]error
 	partitions map[string][]HeightPartition // key: algo+"/"+poolType
 	listErr    map[string]error
 	dropErr    map[string]error
@@ -19,18 +24,25 @@ type fakeRepo struct {
 
 	// unresolved, if set for a given target key + partition name,
 	// simulates a `blocks` row still unresolved inside that
-	// partition's range: DropOldPartitions will skip (never drop)
+	// partition's range: RetainPartitions will skip (never drop)
 	// that partition and return the given SkippedPartition instead,
-	// exactly like the real db.DropOldPartitions would.
+	// exactly like the real db.RetainPartitions would.
 	unresolved map[string]map[string]SkippedPartition
 }
 
 type dropCall struct {
-	algo, poolType string
-	belowHeight    int64
+	algo, poolType, network string
+	dryRun                  bool
+	belowHeight             int64
 }
 
 func key(algo, poolType string) string { return algo + "/" + poolType }
+
+func (f *fakeRepo) ChainTipHeight(_ context.Context, algo, network string) (int64, bool, error) {
+	k := algo + "/" + network
+	h, ok := f.tips[k]
+	return h, ok, f.tipErr[k]
+}
 
 func (f *fakeRepo) ListHeightPartitions(_ context.Context, algo, poolType string) ([]HeightPartition, error) {
 	if err, ok := f.listErr[key(algo, poolType)]; ok {
@@ -39,8 +51,8 @@ func (f *fakeRepo) ListHeightPartitions(_ context.Context, algo, poolType string
 	return f.partitions[key(algo, poolType)], nil
 }
 
-func (f *fakeRepo) DropOldPartitions(_ context.Context, algo, poolType string, belowHeight int64) ([]string, []SkippedPartition, error) {
-	f.dropCalls = append(f.dropCalls, dropCall{algo: algo, poolType: poolType, belowHeight: belowHeight})
+func (f *fakeRepo) RetainPartitions(_ context.Context, algo, poolType, network string, belowHeight int64, dryRun bool) ([]string, []SkippedPartition, error) {
+	f.dropCalls = append(f.dropCalls, dropCall{algo: algo, poolType: poolType, network: network, dryRun: dryRun, belowHeight: belowHeight})
 	if err, ok := f.dropErr[key(algo, poolType)]; ok {
 		return nil, nil, err
 	}
@@ -59,19 +71,23 @@ func (f *fakeRepo) DropOldPartitions(_ context.Context, algo, poolType string, b
 		}
 		dropped = append(dropped, p.Name)
 	}
-	f.partitions[key(algo, poolType)] = kept
+	if !dryRun {
+		f.partitions[key(algo, poolType)] = kept
+	}
 	return dropped, skipped, nil
 }
 
 func TestRunOnce_DropsOnlyPartitionsFullyBelowCutoff(t *testing.T) {
-	repo := &fakeRepo{partitions: map[string][]HeightPartition{
-		key("RXT", "PPLNS"): {
-			{Name: "shares_rxt_pplns_h000000000000", RangeStart: 0, RangeEnd: 100000},
-			{Name: "shares_rxt_pplns_h000000100000", RangeStart: 100000, RangeEnd: 200000},
-			{Name: "shares_rxt_pplns_h000000200000", RangeStart: 200000, RangeEnd: 300000},
-		},
-	}}
-	r := New(repo, Config{Targets: []Target{
+	repo := &fakeRepo{
+		tips: map[string]int64{"RXT/TESTNET": 299999},
+		partitions: map[string][]HeightPartition{
+			key("RXT", "PPLNS"): {
+				{Name: "shares_rxt_pplns_h000000000000", RangeStart: 0, RangeEnd: 100000},
+				{Name: "shares_rxt_pplns_h000000100000", RangeStart: 100000, RangeEnd: 200000},
+				{Name: "shares_rxt_pplns_h000000200000", RangeStart: 200000, RangeEnd: 300000},
+			},
+		}}
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
 		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 150000},
 	}})
 
@@ -82,7 +98,7 @@ func TestRunOnce_DropsOnlyPartitionsFullyBelowCutoff(t *testing.T) {
 		t.Fatalf("RunOnce: got %+v, want 1 dropped / 0 errors / 1 checked", result)
 	}
 	if len(repo.dropCalls) != 1 || repo.dropCalls[0].belowHeight != 150000 {
-		t.Fatalf("DropOldPartitions call: got %+v, want belowHeight=150000", repo.dropCalls)
+		t.Fatalf("RetainPartitions call: got %+v, want belowHeight=150000", repo.dropCalls)
 	}
 	remaining := repo.partitions[key("RXT", "PPLNS")]
 	if len(remaining) != 2 {
@@ -94,7 +110,7 @@ func TestRunOnce_SkipsTargetWithNonPositiveRetention(t *testing.T) {
 	repo := &fakeRepo{partitions: map[string][]HeightPartition{
 		key("RXT", "PPLNS"): {{Name: "p1", RangeStart: 0, RangeEnd: 100000}},
 	}}
-	r := New(repo, Config{Targets: []Target{
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
 		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 0},
 	}})
 
@@ -105,8 +121,10 @@ func TestRunOnce_SkipsTargetWithNonPositiveRetention(t *testing.T) {
 }
 
 func TestRunOnce_NoPartitionsYetIsNotAnError(t *testing.T) {
-	repo := &fakeRepo{partitions: map[string][]HeightPartition{}}
-	r := New(repo, Config{Targets: []Target{
+	repo := &fakeRepo{
+		tips:       map[string]int64{"RXT/TESTNET": 100},
+		partitions: map[string][]HeightPartition{}}
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
 		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 100000},
 	}})
 
@@ -118,10 +136,11 @@ func TestRunOnce_NoPartitionsYetIsNotAnError(t *testing.T) {
 
 func TestRunOnce_ListErrorIsCountedAndDoesNotPanic(t *testing.T) {
 	repo := &fakeRepo{
+		tips:       map[string]int64{"RXT/TESTNET": 100},
 		partitions: map[string][]HeightPartition{},
 		listErr:    map[string]error{key("RXT", "PPLNS"): errors.New("connection reset")},
 	}
-	r := New(repo, Config{Targets: []Target{
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
 		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 100000},
 	}})
 
@@ -133,12 +152,13 @@ func TestRunOnce_ListErrorIsCountedAndDoesNotPanic(t *testing.T) {
 
 func TestRunOnce_DropErrorIsCountedAndDoesNotPanic(t *testing.T) {
 	repo := &fakeRepo{
+		tips: map[string]int64{"RXT/TESTNET": 99999},
 		partitions: map[string][]HeightPartition{
 			key("RXT", "PPLNS"): {{Name: "p1", RangeStart: 0, RangeEnd: 100000}},
 		},
 		dropErr: map[string]error{key("RXT", "PPLNS"): errors.New("lock timeout")},
 	}
-	r := New(repo, Config{Targets: []Target{
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
 		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 50000},
 	}})
 
@@ -149,12 +169,14 @@ func TestRunOnce_DropErrorIsCountedAndDoesNotPanic(t *testing.T) {
 }
 
 func TestRunOnce_MultipleTargetsAreIndependent(t *testing.T) {
-	repo := &fakeRepo{partitions: map[string][]HeightPartition{
-		key("RXT", "PPLNS"): {{Name: "p1", RangeStart: 0, RangeEnd: 100000}},
-		key("RXM", "SOLO"):  {{Name: "p2", RangeStart: 0, RangeEnd: 100000}, {Name: "p3", RangeStart: 100000, RangeEnd: 200000}},
-	}}
-	r := New(repo, Config{Targets: []Target{
-		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 200000}, // frontier 100000, cutoff -100000: everything survives
+	repo := &fakeRepo{
+		tips: map[string]int64{"RXT/TESTNET": 99999, "RXM/TESTNET": 199999},
+		partitions: map[string][]HeightPartition{
+			key("RXT", "PPLNS"): {{Name: "p1", RangeStart: 0, RangeEnd: 100000}},
+			key("RXM", "SOLO"):  {{Name: "p2", RangeStart: 0, RangeEnd: 100000}, {Name: "p3", RangeStart: 100000, RangeEnd: 200000}},
+		}}
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{
+		{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 200000}, // frontier 100000, window exceeds the frontier, everything survives
 		{Algo: "RXM", PoolType: "SOLO", RetentionBlocks: 100000},  // frontier 200000, cutoff 100000: p2 dropped
 	}})
 
@@ -181,6 +203,7 @@ func TestRunOnce_MultipleTargetsAreIndependent(t *testing.T) {
 // still drops normally in the same pass.
 func TestRunOnce_SkipsPartitionStillHoldingUnresolvedBlock(t *testing.T) {
 	repo := &fakeRepo{
+		tips: map[string]int64{"RXT/TESTNET": 299999},
 		partitions: map[string][]HeightPartition{
 			key("RXT", "PPLNS"): {
 				{Name: "shares_rxt_pplns_h000000000000", RangeStart: 0, RangeEnd: 100000},
@@ -199,6 +222,7 @@ func TestRunOnce_SkipsPartitionStillHoldingUnresolvedBlock(t *testing.T) {
 	}
 	m := metrics.New("test")
 	r := New(repo, Config{
+		Network: "TESTNET",
 		Targets: []Target{{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 50000}},
 		Metrics: m,
 	})
@@ -206,6 +230,11 @@ func TestRunOnce_SkipsPartitionStillHoldingUnresolvedBlock(t *testing.T) {
 	// frontier=300000, cutoff=250000 -> [0,100000) and [100000,200000)
 	// are both fully below cutoff and eligible, but the second one has
 	// an unresolved block in range and must be skipped, not dropped.
+	preview := r.Preview(context.Background())
+	if preview.PartitionsSkipped != 1 || len(preview.Targets[0].WouldDrop) != 1 ||
+		preview.Targets[0].WouldDrop[0] != "shares_rxt_pplns_h000000000000" {
+		t.Fatalf("preview did not protect the unresolved block: %+v", preview)
+	}
 	result := r.RunOnce(context.Background())
 	if result.PartitionsDropped != 1 {
 		t.Fatalf("PartitionsDropped: got %d, want 1", result.PartitionsDropped)
@@ -252,6 +281,7 @@ func TestRunOnce_SkipsPartitionStillHoldingUnresolvedBlock(t *testing.T) {
 func TestRunLoop_StopsOnContextCancel(t *testing.T) {
 	repo := &fakeRepo{partitions: map[string][]HeightPartition{}}
 	r := New(repo, Config{
+		Network:      "TESTNET",
 		Targets:      []Target{{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 100000}},
 		PollInterval: time.Millisecond,
 	})
@@ -273,7 +303,7 @@ func TestRunLoop_StopsOnContextCancel(t *testing.T) {
 
 func TestRunLoop_ZeroIntervalExitsImmediately(t *testing.T) {
 	repo := &fakeRepo{partitions: map[string][]HeightPartition{}}
-	r := New(repo, Config{Targets: []Target{{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 100000}}})
+	r := New(repo, Config{Network: "TESTNET", Targets: []Target{{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: 100000}}})
 
 	done := make(chan struct{})
 	go func() {
@@ -285,5 +315,126 @@ func TestRunLoop_ZeroIntervalExitsImmediately(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("RunLoop with PollInterval<=0 should return immediately")
+	}
+}
+
+func TestRetentionFrontier(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		tip, window, cutoff int64
+		want                int
+	}{
+		{"tip in a partially filled bucket", 149, 50, 100, 1},
+		{"one more height retained", 149, 51, 99, 0},
+		{"gap before a future bucket", 400, 50, 150, 1},
+		{"first height of new bucket", 100, 1, 100, 1},
+		{"maximum tip", math.MaxInt64, 50, math.MaxInt64 - 50, 2},
+		{"maximum window", math.MaxInt64, math.MaxInt64, 0, 0},
+		{"genesis", 0, 1, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const k = "RXT/PPLNS"
+			repo := &fakeRepo{
+				tips: map[string]int64{"RXT/MAINNET": tt.tip},
+				partitions: map[string][]HeightPartition{k: {
+					{Name: "old", RangeStart: 0, RangeEnd: 100},
+					{Name: "recent", RangeStart: 100, RangeEnd: 200},
+					{Name: "distant", RangeStart: math.MaxInt64 - 100, RangeEnd: math.MaxInt64},
+				}},
+			}
+			r := New(repo, Config{
+				Network: "MAINNET",
+				Targets: []Target{{Algo: "RXT", PoolType: "PPLNS", RetentionBlocks: tt.window}},
+			})
+			preview := r.Preview(context.Background())
+			if preview.Errors != 0 || preview.PartitionsDropped != 0 || len(preview.Targets[0].WouldDrop) != tt.want || len(repo.partitions[k]) != 3 {
+				t.Fatalf("preview = %+v, remaining = %v", preview, repo.partitions[k])
+			}
+			applied := r.RunOnce(context.Background())
+			if applied.Errors != 0 || applied.PartitionsDropped != tt.want || len(repo.partitions[k]) != 3-tt.want {
+				t.Fatalf("apply = %+v, remaining = %v", applied, repo.partitions[k])
+			}
+			if tt.cutoff == 0 {
+				if len(repo.dropCalls) != 0 {
+					t.Fatalf("no eligible range, got calls %+v", repo.dropCalls)
+				}
+				return
+			}
+			if len(repo.dropCalls) != 2 || !repo.dropCalls[0].dryRun || repo.dropCalls[1].dryRun {
+				t.Fatalf("unexpected preview / apply calls %v", repo.dropCalls)
+			}
+			for _, call := range repo.dropCalls {
+				if call.belowHeight != tt.cutoff || call.network != "MAINNET" || call.algo != "RXT" || call.poolType != "PPLNS" {
+					t.Errorf("got %+v, want RXT/PPLNS on MAINNET cutoff=%d", call, tt.cutoff)
+				}
+			}
+		})
+	}
+}
+
+func TestRetentionRequiresOwnTip(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		tips       map[string]int64
+		err        error
+		wantErrors int
+	}{
+		{"unknown", nil, nil, 0},
+		{"different network", map[string]int64{"XMR/TESTNET": 300}, nil, 0},
+		{"different algo", map[string]int64{"RXM/MAINNET": 300}, nil, 0},
+		{"invalid height", map[string]int64{"XMR/MAINNET": math.MinInt64}, nil, 1},
+		{"read failed", map[string]int64{"XMR/MAINNET": 300}, errors.New("query failed"), 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &fakeRepo{
+				tips:       tt.tips,
+				tipErr:     map[string]error{"XMR/MAINNET": tt.err},
+				partitions: map[string][]HeightPartition{"XMR/SOLO": {{Name: "early", RangeEnd: 100}, {Name: "later", RangeStart: 200, RangeEnd: 300}}},
+			}
+			var logs strings.Builder
+			m := metrics.New("test")
+			r := New(repo, Config{
+				Network: "MAINNET",
+				Targets: []Target{{Algo: "XMR", PoolType: "SOLO", RetentionBlocks: 40}},
+				Logf:    func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) },
+				Metrics: m,
+			})
+			for _, run := range []func(context.Context) PassResult{r.Preview, r.RunOnce} {
+				logs.Reset()
+				result := run(context.Background())
+				if result.Errors != tt.wantErrors || len(repo.dropCalls) != 0 || !strings.Contains(logs.String(), "XMR/SOLO on MAINNET") {
+					t.Fatalf("result=%+v calls=%v log=%q", result, repo.dropCalls, logs.String())
+				}
+				if tt.wantErrors == 0 && !strings.Contains(logs.String(), "no recent chain tip in network_state") {
+					t.Fatalf("missing tip was not reported: %s", logs.String())
+				}
+			}
+			if got := testutil.ToFloat64(m.RetentionRunErrorsTotal.WithLabelValues("XMR", "SOLO")); got != float64(tt.wantErrors) {
+				t.Errorf("scheduled errors = %g, want %d", got, tt.wantErrors)
+			}
+		})
+	}
+}
+
+func TestRetentionContinuesAfterTipError(t *testing.T) {
+	repo := &fakeRepo{
+		tips:   map[string]int64{"C29/MAINNET": 499, "RXM/MAINNET": 499},
+		tipErr: map[string]error{"RXT/MAINNET": errors.New("read failed")},
+		partitions: map[string][]HeightPartition{
+			"C29/SOLO": {{Name: "future", RangeStart: 500, RangeEnd: 600}},
+			"RXM/SOLO": {{Name: "old", RangeEnd: 100}, {Name: "recent", RangeStart: 400, RangeEnd: 500}},
+		},
+	}
+	r := New(repo, Config{
+		Network: "MAINNET",
+		Targets: []Target{
+			{Algo: "RXT", PoolType: "SOLO", RetentionBlocks: 50},
+			{Algo: "C29", PoolType: "SOLO", RetentionBlocks: 50},
+			{Algo: "RXM", PoolType: "SOLO", RetentionBlocks: 50},
+		},
+	})
+	result := r.RunOnce(context.Background())
+	if result.Errors != 1 || result.PartitionsDropped != 1 || len(repo.dropCalls) != 1 || repo.dropCalls[0].algo != "RXM" {
+		t.Fatalf("got %+v calls=%+v, want only RXM to advance", result, repo.dropCalls)
 	}
 }

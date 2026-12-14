@@ -1,10 +1,12 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -135,6 +137,7 @@ func EnsureHeightPartition(ctx context.Context, pool *pgxpool.Pool, algo, poolTy
 // HeightPartition describes one existing block_height RANGE leaf
 // partition under a shares_<algo>_<poolType> parent.
 type HeightPartition struct {
+	Schema     string
 	Name       string
 	RangeStart int64
 	RangeEnd   int64 // exclusive upper bound
@@ -152,11 +155,11 @@ func ListHeightPartitions(ctx context.Context, pool *pgxpool.Pool, algo, poolTyp
 
 	parent := heightPartitionParent(algo, poolType)
 	rows, err := pool.Query(ctx, `
-		SELECT c.relname, pg_get_expr(c.relpartbound, c.oid) AS bound
+		SELECT n.nspname, c.relname, pg_get_expr(c.relpartbound, c.oid) AS bound
 		FROM pg_inherits i
 		JOIN pg_class c ON c.oid = i.inhrelid
-		JOIN pg_class p ON p.oid = i.inhparent
-		WHERE p.relname = $1
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE i.inhparent = to_regclass($1)
 	`, parent)
 	if err != nil {
 		return nil, fmt.Errorf("db: listing height partitions for %s: %w", parent, err)
@@ -165,8 +168,8 @@ func ListHeightPartitions(ctx context.Context, pool *pgxpool.Pool, algo, poolTyp
 
 	var out []HeightPartition
 	for rows.Next() {
-		var name, bound string
-		if err := rows.Scan(&name, &bound); err != nil {
+		var schema, name, bound string
+		if err := rows.Scan(&schema, &name, &bound); err != nil {
 			return nil, fmt.Errorf("db: scanning height partition row: %w", err)
 		}
 		m := partitionBoundPattern.FindStringSubmatch(bound)
@@ -183,30 +186,17 @@ func ListHeightPartitions(ctx context.Context, pool *pgxpool.Pool, algo, poolTyp
 		if err != nil {
 			return nil, fmt.Errorf("db: parsing partition bound end %q: %w", m[2], err)
 		}
-		out = append(out, HeightPartition{Name: name, RangeStart: start, RangeEnd: end})
+		out = append(out, HeightPartition{Schema: schema, Name: name, RangeStart: start, RangeEnd: end})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("db: iterating height partitions for %s: %w", parent, err)
 	}
+	slices.SortFunc(out, func(a, b HeightPartition) int { return cmp.Compare(a.RangeStart, b.RangeStart) })
 	return out, nil
 }
 
-// SkippedPartition describes one leaf partition that DropOldPartitions
-// found otherwise eligible to drop (its whole range is below the
-// caller's belowHeight cutoff) but did NOT drop, because the `blocks`
-// table still has an unresolved (unlocked = FALSE) row whose height
-// falls inside that partition's [RangeStart, RangeEnd) range. See
-// DropOldPartitions's doc comment for why this check exists: dropping
-// this partition would destroy a still-pending (or forever-retrying
-// payout) block's winning shares before the unlocker/payout pass ever
-// gets to read them — silent, unrecoverable data loss on the
-// money-critical path.
-//
-// BlockID/BlockHeight identify the EARLIEST (lowest-height) unresolved
-// block found in range — there may be more than one, but this is
-// sufficient for an operator to go look at `blocks` themselves, and
-// picking a single deterministic row keeps this type (and its log
-// line) simple.
+// SkippedPartition identifies the earliest pending block protecting a
+// bucket. A PPLNS block may depend on shares from an earlier bucket.
 type SkippedPartition struct {
 	Name       string
 	RangeStart int64
@@ -216,88 +206,97 @@ type SkippedPartition struct {
 	BlockHeight int64
 }
 
-// unresolvedBlockInRange reports the earliest (lowest height) `blocks`
-// row for (algo, poolType) with unlocked = FALSE and height in
-// [rangeStart, rangeEnd), or found = false if no such row exists. Uses
-// a real, indexed WHERE clause (idx_blocks_algo_pool_type covers
-// algo+pool_type, idx_blocks_height covers height) rather than loading
-// candidate rows into memory and filtering in Go — see
-// migrations/0001_initial_schema.up.sql for the exact index names.
-func unresolvedBlockInRange(ctx context.Context, pool *pgxpool.Pool, algo, poolType string, rangeStart, rangeEnd int64) (blockID, blockHeight int64, found bool, err error) {
+// PPLNS walks backwards from the finding height until it fills the
+// reward or reaches height 1. Other payout modes read a single height.
+func pendingBlockUsingPartition(ctx context.Context, tx pgx.Tx, algo, poolType string, p HeightPartition) (*SkippedPartition, error) {
 	const stmt = `
 		SELECT id, height
 		FROM blocks
 		WHERE algo = $1 AND pool_type = $2 AND unlocked = FALSE
-		  AND height >= $3 AND height < $4
-		ORDER BY height ASC
+		  AND height >= $3 AND ($2 = 'PPLNS' OR height < $4)
+		ORDER BY height, id
 		LIMIT 1`
-	err = pool.QueryRow(ctx, stmt, algo, poolType, rangeStart, rangeEnd).Scan(&blockID, &blockHeight)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, 0, false, nil
-		}
-		return 0, 0, false, fmt.Errorf("db: querying unresolved blocks for %s/%s in range [%d,%d): %w", algo, poolType, rangeStart, rangeEnd, err)
+	block := &SkippedPartition{Name: p.Name, RangeStart: p.RangeStart, RangeEnd: p.RangeEnd}
+	err := tx.QueryRow(ctx, stmt, algo, poolType, p.RangeStart, p.RangeEnd).Scan(&block.BlockID, &block.BlockHeight)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
 	}
-	return blockID, blockHeight, true, nil
+	if err != nil {
+		return nil, fmt.Errorf("db: checking pending blocks for %s/%s bucket [%d,%d): %w", algo, poolType, p.RangeStart, p.RangeEnd, err)
+	}
+	return block, nil
 }
 
-// DropOldPartitions implements the shares retention model: "delete all
-// shares of a given algo+pool_type with a block height lower than X".
-// It identifies every block_height leaf partition whose entire range is
-// below belowHeight (i.e. RangeEnd <= belowHeight) and drops those whole
-// partitions — it never issues row-level DELETEs. Partitions that only
-// partially overlap the cutoff are left alone (dropping them would
-// destroy still-live rows); callers that need exact-row cutoffs should
-// choose belowHeight to land on a bucket boundary, or accept that
-// retention is bucket-granular.
-//
-// CRITICAL SAFETY CHECK: before actually dropping an otherwise-eligible
-// partition, this checks whether `blocks` still has any unresolved
-// (unlocked = FALSE) row whose height falls inside that partition's
-// range — see unresolvedBlockInRange and SkippedPartition's doc
-// comments for why (a genuinely pending block, or one stuck forever
-// retrying a failed payout, needs that partition's shares to still
-// exist when the unlocker/payout pass finally reads it). A partition
-// with such a row is left alone (added to the returned skipped slice
-// instead of dropped) — this does NOT abort the whole call: every
-// OTHER eligible partition for this same (algo, poolType) with no
-// unresolved blocks in its own range is still dropped normally. The
-// skipped partition is simply retried on the next call (nothing about
-// it is special-cased or remembered between calls), since it is still
-// a candidate every time belowHeight advances past it again.
-//
-// This function is a mechanism, not a policy: nothing in this package
-// calls it on a schedule. Wiring it into a periodic job (e.g. a cron/
-// ticker in cmd/backend) is future work.
-func DropOldPartitions(ctx context.Context, pool *pgxpool.Pool, algo, poolType string, belowHeight int64) (dropped []string, skipped []SkippedPartition, err error) {
+// RetainPartitions returns whole buckets below the exclusive cutoff that
+// were dropped (or would be dropped in dry-run mode). The caller bounds the
+// cutoff by the network's chain tip. Buckets with unresolved blocks remain
+// available for payout, and can be reconsidered on the next pass.
+func RetainPartitions(ctx context.Context, pool *pgxpool.Pool, algo, poolType, network string, belowHeight int64, dryRun bool) (dropped []string, skipped []SkippedPartition, err error) {
+	if err := ValidateNetwork(network); err != nil {
+		return nil, nil, err
+	}
 	partitions, err := ListHeightPartitions(ctx, pool, algo, poolType)
 	if err != nil {
 		return nil, nil, err
 	}
-
 	for _, p := range partitions {
 		if p.RangeEnd > belowHeight {
 			continue
 		}
-		blockID, blockHeight, unresolved, err := unresolvedBlockInRange(ctx, pool, algo, poolType, p.RangeStart, p.RangeEnd)
+		var pending *SkippedPartition
+		// One short transaction per candidate. Keep late writes out of
+		// the bucket between checking its network and dropping it.
+		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			// A single pending PPLNS payout can protect many large
+			// buckets. Skip those before locking or scanning any shares.
+			var err error
+			pending, err = pendingBlockUsingPartition(ctx, tx, algo, poolType, p)
+			if err != nil || pending != nil {
+				return err
+			}
+			name := pgx.Identifier{p.Schema, p.Name}.Sanitize()
+			if !dryRun {
+				if _, err := tx.Exec(ctx, "LOCK TABLE "+name+" IN SHARE MODE NOWAIT"); err != nil {
+					return err
+				}
+			}
+			// The partition key omits network. A tip for one network
+			// must never authorize removing another network's shares.
+			var otherNetwork bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM "+name+" WHERE network <> $1)", network).Scan(&otherNetwork); err != nil {
+				return err
+			}
+			if otherNetwork {
+				return fmt.Errorf("partition contains shares outside %s", network)
+			}
+
+			if dryRun {
+				return nil
+			}
+
+			// Repeat the check after the scan under a lock that excludes
+			// inserts and relocks. Bound the wait for DROP's DDL locks.
+			if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '1s'"); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "LOCK TABLE blocks IN SHARE MODE NOWAIT"); err != nil {
+				return err
+			}
+			pending, err = pendingBlockUsingPartition(ctx, tx, algo, poolType, p)
+			if err != nil || pending != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, "DROP TABLE "+name)
+			return err
+		})
 		if err != nil {
-			return dropped, skipped, err
+			return dropped, skipped, fmt.Errorf("db: evaluating partition %s: %w", p.Name, err)
 		}
-		if unresolved {
-			skipped = append(skipped, SkippedPartition{
-				Name:        p.Name,
-				RangeStart:  p.RangeStart,
-				RangeEnd:    p.RangeEnd,
-				BlockID:     blockID,
-				BlockHeight: blockHeight,
-			})
-			continue
+		if pending != nil {
+			skipped = append(skipped, *pending)
+		} else {
+			dropped = append(dropped, p.Name)
 		}
-		name := pgx.Identifier{p.Name}.Sanitize()
-		if _, err := pool.Exec(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", name)); err != nil {
-			return dropped, skipped, fmt.Errorf("db: dropping partition %s: %w", p.Name, err)
-		}
-		dropped = append(dropped, p.Name)
 	}
 	return dropped, skipped, nil
 }

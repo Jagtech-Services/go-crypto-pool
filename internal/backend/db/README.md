@@ -19,9 +19,8 @@ See `migrations/0001_initial_schema.up.sql` for the full DDL. Summary:
   The bucket width is `HeightPartitionBucketSize` in `db.go` — a
   **placeholder default (100000), explicitly not tuned** against real
   testnet volume yet. It's a single Go constant precisely so it can be
-  changed later without a schema redesign; `EnsureHeightPartition` and
-  `DropOldPartitions` both take bucket size as a parameter rather than
-  hardcoding it.
+  changed later without a schema redesign. Retention reads the actual
+  partition bounds from PostgreSQL.
 
 - **`blocks`** — plain, unpartitioned, permanent table. No retention/
   cleanup logic; blocks are never deleted.
@@ -51,15 +50,30 @@ See `migrations/0001_initial_schema.up.sql` for the full DDL. Summary:
 
 ## Retention model for `shares`
 
-Retention is "delete all shares of a given algo+pool_type below block
-height X," implemented as **whole-partition drops**, never row-level
-`DELETE`. `DropOldPartitions(ctx, pool, algo, poolType, belowHeight)`
-finds every `block_height` leaf partition whose entire range already
-falls below `belowHeight` and drops it.
+The scheduled job and `backend retention run` use the same checks. For
+a manual pass, set `-network` or `GCPOOL_NETWORK` and use the same
+`GCPOOL_RETENTION_*_BLOCKS` overrides or `GCPOOL_RETENTION_BLOCKS` as
+the server. The command does not load the server's TOML file. The
+default preview exits nonzero and reports which buckets would drop.
+Pass `-yes` to apply after reviewing the preview.
 
-This is a mechanism only — nothing in this package calls it on a
-schedule. Wiring it into an actual periodic job (cron/ticker in
-`cmd/backend`) is future work.
+Each target needs a `network_state` sample for its own algorithm and
+network from the past hour. The built-in pollers cover RXT, C29, SHA3X
+and RXM. A target with no recent sample keeps all of its partitions.
+This includes standalone coins without a matching poller.
+
+The job ignores buckets starting beyond the tip, caps the exclusive
+frontier at tip plus one, and subtracts the retention window. Only whole
+buckets ending at or below that cutoff qualify. An unresolved block
+protects its bucket. PPLNS can read backwards, so a pending PPLNS
+block also protects all earlier PPLNS buckets for that algorithm.
+
+The partition key omits network, so the job checks each remaining
+candidate for other networks' shares. A mismatch stops that
+target with an error. Apply holds a write-blocking lock on the old
+bucket during this check. A short share lock on `blocks` protects the final
+pending check and drop. A conflicting writer stops this target for the pass.
+Completed drops commit one bucket at a time.
 
 ## Retention model for `hash_history`
 
@@ -98,7 +112,7 @@ recomputed fresh on every poll tick rather than baked into the schema.
 - `db.go` — `Config`/`Open` (pgx pool setup), `HeightPartitionBucketSize`,
   `ValidAlgos`/`ValidPoolTypes`.
 - `partition.go` — `EnsureHeightPartition`, `ListHeightPartitions`,
-  `DropOldPartitions`, `BucketBounds`, algo/pool_type validation.
+  `RetainPartitions`, `BucketBounds`, algo/pool_type validation.
 - `repository.go` — `Repository` with `InsertShare`/`InsertBlock`. This is
   intentionally minimal (not a full CRUD surface) — schema + plumbing
   only, per the task scope.
@@ -112,11 +126,7 @@ recomputed fresh on every poll tick rather than baked into the schema.
   `hash_history`), and `PoolTypeHashHistory`/`MinerHashHistory`/
   `NetworkDifficultyHistory` (reads over `hash_history`, backing
   `internal/backend/statsapi`'s history endpoints).
-- `migrate.go` — `ApplyMigrations`, a tiny embedded-FS migration runner
-  (no version-tracking table yet; only safe against a fresh database).
-  Fine for bootstrap/tests today; a real migration tool (golang-migrate
-  or similar) with version tracking is a reasonable follow-up once there
-  are more than a couple of migration files.
+- `migrate.go` applies embedded migrations and tracks them in `schema_migrations`.
 - `migrations/*.sql` — hand-written migration files, `NNNN_name.up.sql` /
   `.down.sql` convention (golang-migrate-compatible naming, even though
   the current runner doesn't use golang-migrate itself).
@@ -125,30 +135,20 @@ recomputed fresh on every poll tick rather than baked into the schema.
 
 ## Running the integration tests
 
+Use a disposable PostgreSQL database. These tests drop tables, apply
+migrations and truncate data. CI provides a fresh PostgreSQL 16 service.
+Run both packages serially because they reset the same schema.
+
 ```sh
 export GCPOOL_TEST_DSN="postgres://postgres@127.0.0.1:5544/gcpool_test?sslmode=disable"
-go test ./internal/backend/db/... -run Integration -v
+go test -race -count=1 -p 1 -v ./internal/backend/db ./cmd/backend
 ```
 
-Verified against a local Postgres 17.5 instance during implementation.
-Covers: partition-tree shape (`pg_partitioned_table`/`pg_inherits`
-introspection), `InsertShare`/`InsertBlock` round-trips, partition
-pruning via `EXPLAIN` (confirms irrelevant algo/pool_type/height
-partitions never appear in the plan), and `DropOldPartitions` removing
-exactly the intended rows/partitions and nothing else.
-
-If `GCPOOL_TEST_DSN` isn't set, these tests are skipped (not failed) so
-`go test ./...` stays green in environments with no Postgres available.
+Without `GCPOOL_TEST_DSN`, the PostgreSQL tests skip.
 
 ## Known follow-ups (not in scope for this pass)
 
-- No migration version-tracking table — `ApplyMigrations` re-runs every
-  file every time; fine for tests/bootstrap, not for a live database that
-  already has migration 0001 applied.
-- No scheduler/cron wiring for `DropOldPartitions` — mechanism exists,
-  policy (when/how often to call it, what "live threshold" means per
-  algo) is future work.
-- `HeightPartitionBucketSize` is an unturned placeholder; revisit once
+- `HeightPartitionBucketSize` is an untuned placeholder; revisit once
   real testnet share volume is observed.
 - `pools`/`ports` config tables are intentionally minimal (no per-port
   vardiff curve, no pool-level fee config yet) — extend as needed.

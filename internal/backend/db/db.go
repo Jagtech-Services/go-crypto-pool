@@ -26,9 +26,8 @@ import (
 // volume per algo is observed (rows/bucket, partition count, vacuum/
 // planning overhead). It is deliberately expressed as a single Go
 // constant (rather than hardcoded per-partition DDL) so it can be
-// changed later without a schema redesign — see EnsureHeightPartition
-// and DropOldPartitions, which are the only things that need to agree on
-// its value, plus the seed buckets created in
+// changed later without a schema redesign. EnsureHeightPartition
+// must agree with the seed buckets created in
 // migrations/0001_initial_schema.up.sql (which must be kept in sync if
 // this constant ever changes before that migration is amended/replaced).
 const HeightPartitionBucketSize int64 = 100000

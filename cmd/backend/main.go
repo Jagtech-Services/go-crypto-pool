@@ -1708,14 +1708,14 @@ func disburseEntriesToDB(entries []disburse.DebitEntry) []db.DisburseEntry {
 	return out
 }
 
-// retentionRepositoryAdapter adapts a raw *pgxpool.Pool (rather than
-// *db.Repository) to retention.Repository, since db.ListHeightPartitions/
-// db.DropOldPartitions are free functions taking a pool directly, not
-// db.Repository methods (see internal/backend/db/partition.go) —
-// unlike unlockerRepositoryAdapter/disburseRepositoryAdapter above,
-// which wrap *db.Repository methods.
+// retentionRepositoryAdapter uses the same database for chain tips,
+// partition previews and cleanup.
 type retentionRepositoryAdapter struct {
 	pool *pgxpool.Pool
+}
+
+func (a retentionRepositoryAdapter) ChainTipHeight(ctx context.Context, algo, network string) (int64, bool, error) {
+	return db.NewRepository(a.pool).ChainTipHeight(ctx, algo, network)
 }
 
 func (a retentionRepositoryAdapter) ListHeightPartitions(ctx context.Context, algo, poolType string) ([]retention.HeightPartition, error) {
@@ -1730,11 +1730,8 @@ func (a retentionRepositoryAdapter) ListHeightPartitions(ctx context.Context, al
 	return out, nil
 }
 
-func (a retentionRepositoryAdapter) DropOldPartitions(ctx context.Context, algo, poolType string, belowHeight int64) ([]string, []retention.SkippedPartition, error) {
-	dropped, skipped, err := db.DropOldPartitions(ctx, a.pool, algo, poolType, belowHeight)
-	if err != nil {
-		return nil, nil, err
-	}
+func (a retentionRepositoryAdapter) RetainPartitions(ctx context.Context, algo, poolType, network string, belowHeight int64, dryRun bool) ([]string, []retention.SkippedPartition, error) {
+	names, skipped, err := db.RetainPartitions(ctx, a.pool, algo, poolType, network, belowHeight, dryRun)
 	out := make([]retention.SkippedPartition, 0, len(skipped))
 	for _, s := range skipped {
 		out = append(out, retention.SkippedPartition{
@@ -1745,7 +1742,7 @@ func (a retentionRepositoryAdapter) DropOldPartitions(ctx context.Context, algo,
 			BlockHeight: s.BlockHeight,
 		})
 	}
-	return dropped, out, nil
+	return names, out, err
 }
 
 // payoutTrigger adapts a *payout.Calculator into unlocker.PayoutTrigger
@@ -2101,7 +2098,8 @@ const defaultRetentionPollInterval = 1 * time.Hour
 //	                                         combination even when
 //	                                         GCPOOL_RETENTION_BLOCKS is
 //	                                         set for everything else.
-func buildRetentionConfig(cfg config) (out retention.Config, ok bool, err error) {
+func buildRetentionConfig(cfg config, network poolpb.Network) (out retention.Config, ok bool, err error) {
+	out.Network = networkDBString(network)
 	out.PollInterval = cfg.retentionPollInterval
 
 	defaultBlocks := cfg.retentionBlocks
@@ -3268,12 +3266,15 @@ func run(cfg config) error {
 		log.Print("backend: network-state poller disabled (neither GCPOOL_TARI_GRPC_ADDR nor GCPOOL_MONERO_RPC_ADDR is set); network_state stays empty and networkapi's Network* stats fields simply read back as nil")
 	}
 
-	retentionCfg, retentionEnabled, err := buildRetentionConfig(cfg)
+	retentionCfg, retentionEnabled, err := buildRetentionConfig(cfg, network)
 	if err != nil {
 		return fmt.Errorf("configuring share retention/cleanup: %w", err)
 	}
 	if retentionEnabled {
 		retentionCfg.Metrics = m
+		if !networkPollerEnabled {
+			log.Print("backend: network-state poller disabled, retention can only use previously recorded chain tips and will skip targets without one")
+		}
 		rr := retention.New(retentionRepositoryAdapter{pool: pool}, retentionCfg)
 		log.Printf("backend: share retention/cleanup enabled, polling every %s for %d target(s): %v", retentionCfg.PollInterval, len(retentionCfg.Targets), retentionCfg.Targets)
 		go rr.RunLoop(ctx)

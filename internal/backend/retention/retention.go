@@ -2,9 +2,11 @@
 // poll loop: periodically dropping whole `shares` block_height leaf
 // partitions that have aged out of a configured retention window, for
 // every (algo, pool_type) combination an operator has opted into.
+// Only partitions at or below the recorded tip for that exact algorithm
+// and network can advance the cutoff.
 //
 // This is deliberately a PARTITION-DROP design, never row-level
-// DELETE — see internal/backend/db/partition.go's DropOldPartitions
+// DELETE — see internal/backend/db/partition.go's RetainPartitions
 // (the mechanism this package turns into a scheduled policy) and
 // internal/backend/db/README.md's "Retention model for shares"
 // section for why: `shares` is already declaratively partitioned
@@ -22,12 +24,8 @@
 // directly — cmd/backend is the only place this package and db need
 // to meet, via the adapter it defines).
 //
-// CRITICAL: a leaf partition is never dropped purely because it is
-// old — Repository.DropOldPartitions also checks `blocks` for any
-// still-unresolved (unlocked = FALSE) row inside that partition's
-// height range, and leaves that ONE partition alone (skipped, not an
-// error) if one exists. See SkippedPartition's doc comment for the
-// data-loss scenario this guards against.
+// A pending block protects the bucket containing its winning shares.
+// PPLNS payouts can also need shares in any earlier bucket.
 package retention
 
 import (
@@ -46,62 +44,35 @@ type Target struct {
 	Algo     string
 	PoolType string
 
-	// RetentionBlocks is the width, in block-height units, of the
-	// live window this target keeps. A leaf partition is dropped
-	// only once the highest block_height this target has EVER seen
-	// a partition created for (the "frontier" — see frontier's own
-	// doc comment below) has advanced RetentionBlocks past that
-	// partition's own upper bound. Must be > 0 for this target to
-	// ever drop anything; a zero or negative value disables
-	// retention for this target (RunOnce skips it) rather than
-	// dropping every partition including the live one.
+	// RetentionBlocks counts heights to keep through the recorded tip,
+	// inclusive. Whole buckets that overlap this window survive.
+	// Nonpositive windows disable retention for the target.
 	RetentionBlocks int64
 }
 
 // Repository is the narrow persistence surface Runner depends on.
-// *db.Repository-adjacent free functions (db.ListHeightPartitions,
-// db.DropOldPartitions) are wrapped to satisfy this via a small
-// adapter in cmd/backend, mirroring unlocker.Repository/
-// disburse.Repository's role.
 type Repository interface {
-	// ListHeightPartitions returns every existing block_height leaf
-	// partition under shares_<algo>_<poolType>, ordered by range
-	// start — mirrors db.ListHeightPartitions exactly.
+	// ChainTipHeight reads network_state for this exact algorithm and
+	// network. Missing or stale state returns ok=false.
+	ChainTipHeight(ctx context.Context, algo, network string) (height int64, ok bool, err error)
+
 	ListHeightPartitions(ctx context.Context, algo, poolType string) ([]HeightPartition, error)
 
-	// DropOldPartitions drops every leaf partition whose entire
-	// range already falls below belowHeight and returns the names
-	// dropped — mirrors db.DropOldPartitions exactly (whole-
-	// partition DROP TABLE, never row-level DELETE). A partition
-	// that would otherwise be eligible (its whole range is below
-	// belowHeight) but still has an unresolved (unlocked = FALSE)
-	// `blocks` row inside its height range is NOT dropped — it is
-	// returned in skipped instead, and every other eligible
-	// partition for this same (algo, poolType) is still dropped
-	// normally (this call never aborts early because of one
-	// skipped partition). See SkippedPartition's doc comment for
-	// why: destroying that partition would delete a still-pending
-	// (or forever-retrying-payout) block's winning shares before
-	// the unlocker/payout pass ever reads them.
-	DropOldPartitions(ctx context.Context, algo, poolType string, belowHeight int64) (dropped []string, skipped []SkippedPartition, err error)
+	// RetainPartitions checks whole partitions ending at or below the
+	// cutoff. Both modes protect other networks and unresolved blocks.
+	// A dry run returns eligible names without changing the database.
+	RetainPartitions(ctx context.Context, algo, poolType, network string, belowHeight int64, dryRun bool) (names []string, skipped []SkippedPartition, err error)
 }
 
-// HeightPartition mirrors db.HeightPartition field-for-field (see
-// that type's doc comment in internal/backend/db/partition.go).
+// HeightPartition contains the bucket name and bounds used for the cutoff.
 type HeightPartition struct {
 	Name       string
 	RangeStart int64
 	RangeEnd   int64
 }
 
-// SkippedPartition mirrors db.SkippedPartition field-for-field (see
-// that type's doc comment in internal/backend/db/partition.go) — one
-// leaf partition RunOnce found otherwise eligible to drop (fully
-// below its target's retention cutoff) but did NOT drop, because
-// `blocks` still has an unresolved (unlocked = FALSE) row inside that
-// partition's height range. BlockID/BlockHeight identify the
-// earliest such row found, purely so an operator has somewhere to
-// start looking; there may be more than one.
+// SkippedPartition names an otherwise eligible bucket and the first
+// unresolved block whose payout may need shares from it.
 type SkippedPartition struct {
 	Name       string
 	RangeStart int64
@@ -113,6 +84,9 @@ type SkippedPartition struct {
 
 // Config configures a Runner.
 type Config struct {
+	// Network is the backend's configured network, in database form.
+	Network string
+
 	// Targets is the fixed set of (algo, pool_type, retention
 	// window) combinations this job manages. A combination with no
 	// entry here is never touched — same "config knob absent means
@@ -165,9 +139,12 @@ type TargetResult struct {
 	PoolType string
 	Dropped  []string
 
+	// WouldDrop is populated only by Preview.
+	WouldDrop []string
+
 	// Skipped lists every partition this target's pass found
-	// otherwise eligible to drop but did NOT drop because `blocks`
-	// still has an unresolved row in its height range — see
+	// otherwise eligible to drop but did NOT drop because a
+	// pending payout may need its shares — see
 	// SkippedPartition's doc comment. This is expected, healthy
 	// behavior (a genuinely pending block, or one stuck retrying a
 	// failed payout forever), never counted as an Err.
@@ -183,8 +160,8 @@ type PassResult struct {
 	PartitionsDropped int
 
 	// PartitionsSkipped is the total count of partitions skipped
-	// across every target in this pass because they still hold an
-	// unresolved block — see TargetResult.Skipped. Not an error
+	// across every target in this pass because an unresolved
+	// block may need them — see TargetResult.Skipped. Not an error
 	// count: a skip here is expected, healthy behavior, distinct
 	// from both "dropped" and "errored".
 	PartitionsSkipped int
@@ -193,106 +170,115 @@ type PassResult struct {
 	Targets []TargetResult
 }
 
-// RunOnce performs exactly one retention pass: for every configured
-// target, lists that target's existing block_height leaf partitions,
-// computes a cutoff height from the highest partition frontier seen
-// so far minus that target's RetentionBlocks, and drops every leaf
-// partition that falls entirely below the cutoff via
-// Repository.DropOldPartitions (a whole-partition DROP TABLE, never a
-// row-level DELETE — see this package's doc comment) — EXCEPT a
-// partition that still has an unresolved (unlocked = FALSE) `blocks`
-// row inside its height range, which is left alone (skipped, not
-// dropped, not an error) so a genuinely pending block — or one stuck
-// retrying a failed payout forever, see internal/backend/unlocker's
-// outcomePayoutRetry — never loses the shares its payout calculation
-// will eventually need to replay. A skipped partition is retried
-// automatically on the next RunOnce pass; nothing about it is
-// special-cased or remembered between calls.
-//
-// The "frontier" used as the cutoff's basis is simply the highest
-// RangeEnd among that target's OWN currently-existing partitions —
-// i.e. this job infers "how far the live data has advanced" from the
-// partition catalog itself (which EnsureHeightPartition/InsertShare
-// keep advancing on every real insert) rather than querying MAX(block_
-// height) directly. This deliberately avoids an unindexed full-table
-// MAX() scan across every partition on every retention pass; the
-// partition catalog lookup ListHeightPartitions already needs to make
-// (to decide what to drop) doubles as the frontier signal for free.
-// The tradeoff: a target that has stopped receiving new shares
-// entirely (no new EnsureHeightPartition calls) will never advance
-// its frontier and so never drop anything further, even though those
-// old partitions are just as safely droppable by real elapsed time —
-// that's an accepted limitation of a purely height-driven retention
-// model, not a bug in this pass.
+// RunOnce applies one retention pass. Each target gets its own recorded
+// chain tip and partition frontier. An unavailable tip never authorizes a
+// drop, even when another algorithm or network has a known tip.
 func (r *Runner) RunOnce(ctx context.Context) PassResult {
+	return r.runOnce(ctx, false)
+}
+
+// Preview performs the same checks as RunOnce without dropping partitions
+// or updating scheduled-run metrics.
+func (r *Runner) Preview(ctx context.Context) PassResult {
+	return r.runOnce(ctx, true)
+}
+
+func (r *Runner) runOnce(ctx context.Context, dryRun bool) PassResult {
 	var total PassResult
 	for _, target := range r.cfg.Targets {
 		total.TargetsChecked++
-		tr := TargetResult{Algo: target.Algo, PoolType: target.PoolType}
-		passStart := time.Now()
-
-		if target.RetentionBlocks <= 0 {
-			r.logf("retention: %s/%s: RetentionBlocks <= 0, skipping (retention disabled for this target)", target.Algo, target.PoolType)
-			continue
-		}
-
-		partitions, err := r.repo.ListHeightPartitions(ctx, target.Algo, target.PoolType)
-		if err != nil {
-			tr.Err = fmt.Errorf("listing partitions: %w", err)
+		start := time.Now()
+		tr := r.runTarget(ctx, target, dryRun)
+		total.Targets = append(total.Targets, tr)
+		if tr.Err != nil {
 			total.Errors++
-			r.logf("retention: %s/%s: %v", target.Algo, target.PoolType, tr.Err)
-			total.Targets = append(total.Targets, tr)
-			r.observeRun(target.Algo, target.PoolType, false, time.Since(passStart))
-			continue
+			r.logf("retention: %s/%s on %s: %v", target.Algo, target.PoolType, r.cfg.Network, tr.Err)
 		}
-		if len(partitions) == 0 {
-			// Nothing exists yet for this target (no shares
-			// submitted so far) -- not an error, just nothing to do.
-			total.Targets = append(total.Targets, tr)
-			r.observeRun(target.Algo, target.PoolType, true, time.Since(passStart))
-			continue
-		}
-
-		var frontier int64
-		for _, p := range partitions {
-			if p.RangeEnd > frontier {
-				frontier = p.RangeEnd
-			}
-		}
-		belowHeight := frontier - target.RetentionBlocks
-
-		dropped, skipped, err := r.repo.DropOldPartitions(ctx, target.Algo, target.PoolType, belowHeight)
-		if err != nil {
-			tr.Err = fmt.Errorf("dropping partitions below height %d: %w", belowHeight, err)
-			total.Errors++
-			r.logf("retention: %s/%s: %v", target.Algo, target.PoolType, tr.Err)
-			total.Targets = append(total.Targets, tr)
-			r.observeRun(target.Algo, target.PoolType, false, time.Since(passStart))
-			continue
-		}
-
-		tr.Dropped = dropped
-		tr.Skipped = skipped
-		total.PartitionsDropped += len(dropped)
-		total.PartitionsSkipped += len(skipped)
-		if len(dropped) > 0 {
-			r.logf("retention: %s/%s: frontier=%d retention_blocks=%d cutoff=%d: dropped %d partition(s): %v",
-				target.Algo, target.PoolType, frontier, target.RetentionBlocks, belowHeight, len(dropped), dropped)
-		}
-		for _, sp := range skipped {
+		total.PartitionsDropped += len(tr.Dropped)
+		total.PartitionsSkipped += len(tr.Skipped)
+		for _, sp := range tr.Skipped {
 			r.logf("retention: %s/%s: partition %s NOT dropped (block id=%d height=%d still unresolved, unlocked=false)",
 				target.Algo, target.PoolType, sp.Name, sp.BlockID, sp.BlockHeight)
-			if r.cfg.Metrics != nil {
-				r.cfg.Metrics.RetentionPartitionsSkippedUnresolvedTotal.WithLabelValues(target.Algo, target.PoolType).Inc()
-			}
 		}
-		total.Targets = append(total.Targets, tr)
-		r.observeRun(target.Algo, target.PoolType, true, time.Since(passStart))
-		if r.cfg.Metrics != nil && len(dropped) > 0 {
-			r.cfg.Metrics.RetentionPartitionsDroppedTotal.WithLabelValues(target.Algo, target.PoolType).Add(float64(len(dropped)))
+		if dryRun || r.cfg.Metrics == nil || target.RetentionBlocks <= 0 {
+			continue
+		}
+		r.observeRun(target.Algo, target.PoolType, tr.Err == nil, time.Since(start))
+		if len(tr.Skipped) > 0 {
+			r.cfg.Metrics.RetentionPartitionsSkippedUnresolvedTotal.WithLabelValues(target.Algo, target.PoolType).Add(float64(len(tr.Skipped)))
+		}
+		if len(tr.Dropped) > 0 {
+			r.cfg.Metrics.RetentionPartitionsDroppedTotal.WithLabelValues(target.Algo, target.PoolType).Add(float64(len(tr.Dropped)))
 		}
 	}
 	return total
+}
+
+func (r *Runner) runTarget(ctx context.Context, target Target, dryRun bool) TargetResult {
+	algo, poolType, network := target.Algo, target.PoolType, r.cfg.Network
+	tr := TargetResult{Algo: algo, PoolType: poolType}
+	if target.RetentionBlocks <= 0 {
+		r.logf("retention: %s/%s: retention disabled for this target", algo, poolType)
+		return tr
+	}
+	tip, ok, err := r.repo.ChainTipHeight(ctx, algo, network)
+	if err != nil {
+		tr.Err = fmt.Errorf("reading chain tip (dropping nothing): %w", err)
+		return tr
+	}
+	if !ok {
+		r.logf("retention: %s/%s on %s: no recent chain tip in network_state, skipping target", algo, poolType, network)
+		return tr
+	}
+	if tip < 0 {
+		tr.Err = fmt.Errorf("invalid chain tip %d in network_state, dropping nothing", tip)
+		return tr
+	}
+
+	partitions, err := r.repo.ListHeightPartitions(ctx, algo, poolType)
+	if err != nil {
+		tr.Err = fmt.Errorf("listing partitions: %w", err)
+		return tr
+	}
+
+	// A share can create a bucket far ahead of the chain. Ignore such
+	// buckets entirely, including when this pool stopped receiving shares
+	// long before the tip. Never advance past the last plausible bucket.
+	var frontier int64
+	for _, p := range partitions {
+		if p.RangeStart <= tip && p.RangeEnd > frontier {
+			frontier = p.RangeEnd
+		}
+	}
+	// RangeEnd is exclusive and tip is inclusive. The comparison proves
+	// tip+1 fits in int64 even when the recorded height is MaxInt64.
+	if frontier > tip {
+		frontier = tip + 1
+	}
+	if frontier <= target.RetentionBlocks {
+		if dryRun {
+			r.logf("retention: %s/%s on %s: frontier=%d retention_blocks=%d, would drop 0 partitions", algo, poolType, network, frontier, target.RetentionBlocks)
+		}
+		return tr
+	}
+	cutoff := frontier - target.RetentionBlocks
+	names, skipped, err := r.repo.RetainPartitions(ctx, algo, poolType, network, cutoff, dryRun)
+	tr.Skipped = skipped
+	if dryRun {
+		tr.WouldDrop = names
+		r.logf("retention: %s/%s on %s: frontier=%d retention_blocks=%d cutoff=%d: would drop %d partition(s): %v",
+			algo, poolType, network, frontier, target.RetentionBlocks, cutoff, len(names), names)
+	} else {
+		tr.Dropped = names
+		if len(names) > 0 {
+			r.logf("retention: %s/%s on %s: frontier=%d retention_blocks=%d cutoff=%d: dropped %d partition(s): %v",
+				algo, poolType, network, frontier, target.RetentionBlocks, cutoff, len(names), names)
+		}
+	}
+	if err != nil {
+		tr.Err = fmt.Errorf("retention below height %d: %w", cutoff, err)
+	}
+	return tr
 }
 
 // observeRun records retention_run_duration_seconds and (on failure)
