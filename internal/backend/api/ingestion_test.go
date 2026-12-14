@@ -81,6 +81,32 @@ func TestBlockStartsPendingForEveryReportedStatus(t *testing.T) {
 	}
 }
 
+// A protobuf height omitted on the wire decodes as zero. Reject incomplete
+// reports before either one can reserve the unique Tari hash.
+func TestTariAttributionRequiresWorkHeight(t *testing.T) {
+	repo := &fakeRepo{}
+	mux := NewHandler(repo, Config{}).Mux()
+	chain, hash := "TARI", strings.Repeat("ab", 32)
+	s := validShare()
+	s.Algo, s.FoundBlock, s.TariBlockHash, s.BlockHeight = poolpb.Algo_ALGO_RXM, true, hash, 0
+	b := validBlock()
+	b.Algo, b.MergeMineChain, b.Hash, b.Height = s.Algo, &chain, hash, 0
+	b.Network, b.PoolType = s.Network, s.PoolType
+	if rr := postProto(t, mux, "/api/v1/share", s, nil); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "block_height") {
+		t.Fatalf("finder without height: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := postProto(t, mux, "/api/v1/block", b, nil); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "height") {
+		t.Fatalf("block without height: %d %s", rr.Code, rr.Body.String())
+	}
+	s.BlockHeight, s.PaymentAddress = 1, "\t "
+	if rr := postProto(t, mux, "/api/v1/share", s, nil); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "payment_address") {
+		t.Fatalf("blank finder: %d %s", rr.Code, rr.Body.String())
+	}
+	if len(repo.shares) != 0 || len(repo.blocks) != 0 {
+		t.Fatal("incomplete Tari attribution reached storage")
+	}
+}
+
 // The leaf transport submits one item per request. A rejected item must not
 // prevent the same client from reporting later shares or both legs of a find.
 func TestLeafTransportMixedSubmissions(t *testing.T) {
@@ -120,7 +146,7 @@ func TestLeafTransportMixedSubmissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	chain := "TARI"
-	b.Hash, b.MergeMineChain = "secondary", &chain
+	b.Hash, b.MergeMineChain, b.Height = strings.Repeat("ab", 32), &chain, 1
 	if err := client.SubmitBlock(t.Context(), b); err != nil {
 		t.Fatal(err)
 	}

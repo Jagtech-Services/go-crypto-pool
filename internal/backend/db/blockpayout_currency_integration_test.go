@@ -87,12 +87,14 @@ func TestIntegrationRXMBlockPayoutCreditsCorrectCurrency(t *testing.T) {
 	// --- Secondary/Tari leg: merge_mine_chain = 'TARI' ----------------
 	secondaryBlockID := insertRXMBlock(t, pool, "hash-rxm-secondary", strPtr("TARI"))
 	secondaryOutcome, err := repo.ApplyBlockPayout(ctx, db.BlockPayoutRun{
-		BlockID:  secondaryBlockID,
-		Algo:     "RXM",
-		Network:  "TESTNET",
-		PoolType: "PPS",
-		Height:   testBlockHeight,
-		Reward:   600000000000,
+		BlockID:        secondaryBlockID,
+		MergeMineChain: strPtr("TARI"),
+		Hash:           "hash-rxm-secondary",
+		Algo:           "RXM",
+		Network:        "TESTNET",
+		PoolType:       "PPS",
+		Height:         testBlockHeight,
+		Reward:         600000000000,
 		Credits: []db.BlockCredit{
 			{PayoutBucket: "pps", PaymentAddress: minerAddress, Amount: 222222},
 		},

@@ -2,6 +2,7 @@
 package db_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/db"
@@ -15,6 +16,9 @@ func TestPayoutReadsRequireNetwork(t *testing.T) {
 		}
 		if _, err := repo.SharesAtHeight(t.Context(), "RXM", network, "PPS", 100); err == nil {
 			t.Errorf("SharesAtHeight accepted network %q", network)
+		}
+		if _, err := repo.PreviousPPLNSHeight(t.Context(), "RXM", network, 100); err == nil {
+			t.Errorf("PreviousPPLNSHeight accepted network %q", network)
 		}
 		if _, _, err := repo.SoloShare(t.Context(), "RXM", network, 100); err == nil {
 			t.Errorf("SoloShare accepted network %q", network)
@@ -61,7 +65,7 @@ func TestIntegrationRXMPayoutReadsStayOnOneNetwork(t *testing.T) {
 			}
 			primary, auxiliary := blocks[0], blocks[1]
 			if primary.Network != network || primary.Hash != network+"-primary" || primary.MergeMineChain != nil ||
-				auxiliary.Network != network || auxiliary.Hash != network+"-auxiliary" ||
+				auxiliary.Network != network || auxiliary.Hash != strings.ToLower(network)+"-auxiliary" ||
 				auxiliary.MergeMineChain == nil || *auxiliary.MergeMineChain != tari {
 				t.Fatalf("unexpected RXM legs: %+v", blocks)
 			}
@@ -107,5 +111,53 @@ func TestIntegrationNewPayoutMustMatchRecordedBlock(t *testing.T) {
 	out, err := repo.ApplyBlockPayout(ctx, valid)
 	if err != nil || out.AlreadyApplied || out.TotalPaid != 10 || out.Currency != "XMR" {
 		t.Fatalf("corrected payout: %+v, %v", out, err)
+	}
+}
+
+func TestIntegrationSparsePPLNSHeights(t *testing.T) {
+	_, repo, ctx := freshSchema(t)
+	for _, row := range []struct {
+		network, mode string
+		height        int64
+	}{
+		{"TESTNET", "PPLNS", 0},
+		{"TESTNET", "PPLNS", 7},
+		{"MAINNET", "PPLNS", 3_099_998},
+		{"TESTNET", "PPS", 3_099_999},
+		{"TESTNET", "PPLNS", 3_100_000},
+	} {
+		if err := repo.InsertShare(ctx, db.Share{Network: row.network, Algo: "RXM", PoolType: row.mode, BlockHeight: row.height,
+			PaymentAddress: "miner", Timestamp: 1700000000, Shares: 10, BlockDiff: 10}, db.HeightPartitionBucketSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for before, want := range map[int64]int64{3_100_001: 3_100_000, 3_100_000: 7, 7: 0} {
+		if got, err := repo.PreviousPPLNSHeight(ctx, "RXM", "TESTNET", before); err != nil || got != want {
+			t.Fatalf("PPLNS below %d = %d, %v, want %d", before, got, err, want)
+		}
+	}
+}
+
+func TestIntegrationNoFirstPayoutAfterPrimaryStatusChange(t *testing.T) {
+	pool, repo, ctx := freshSchema(t)
+	for _, state := range []struct {
+		name            string
+		valid, unlocked bool
+	}{
+		{"invalidated", false, true},
+		{"already resolved", true, true},
+	} {
+		id := insertRXMBlock(t, pool, state.name, nil)
+		if err := repo.SetBlockStatus(ctx, id, state.valid, state.unlocked); err != nil {
+			t.Fatal(err)
+		}
+		run := testRun(id, []db.BlockCredit{{PayoutBucket: "pps", PaymentAddress: "miner", Amount: 25}})
+		if _, err := repo.ApplyBlockPayout(ctx, run); err == nil {
+			t.Errorf("recorded a first payout after the block was %s", state.name)
+		}
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM block_payouts) + (SELECT count(*) FROM balance)`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale primary claims or credits=%d, err=%v", count, err)
 	}
 }

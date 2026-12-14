@@ -184,6 +184,11 @@ func TestHandleShare_MissingRequiredField(t *testing.T) {
 			s.PaymentAddress = ""
 			return s
 		}(),
+		"blank payment address": func() *poolpb.Share {
+			s := validShare()
+			s.PaymentAddress = " \t\n\u2003"
+			return s
+		}(),
 		"negative block height": func() *poolpb.Share {
 			s := validShare()
 			s.BlockHeight = -1
@@ -853,5 +858,51 @@ func TestMetrics_RateLimited_IncrementsSpecificResult(t *testing.T) {
 	want := `shares_total{algo="unknown",network="unknown",pool_type="unknown",result="rate_limited"} 1`
 	if !strings.Contains(body, want) {
 		t.Errorf("expected %q in /metrics output, got:\n%s", want, body)
+	}
+}
+
+func TestTariBlockHashRequiresAnRXMFinder(t *testing.T) {
+	hash := strings.Repeat("Ab", 32)
+	s := &poolpb.Share{Algo: poolpb.Algo_ALGO_RXM, Network: poolpb.Network_NETWORK_TESTNET, PoolType: poolpb.PoolType_POOL_TYPE_SOLO,
+		Shares: 1, BlockDiff: 1, BlockHeight: 1, PaymentAddress: "miner", PoolId: 42, FoundBlock: true, TariBlockHash: hash}
+	if err := validateShare(s); err != nil {
+		t.Fatal(err)
+	}
+	if row := shareToRecord(s); row.TariBlockHash != strings.ToLower(hash) || row.PoolID != 42 {
+		t.Fatalf("wrong finder: %+v", row)
+	}
+	for _, change := range []func(*poolpb.Share){
+		func(v *poolpb.Share) { v.Algo = poolpb.Algo_ALGO_RXT },
+		func(v *poolpb.Share) { v.FoundBlock = false },
+		func(v *poolpb.Share) { v.TariBlockHash = hash[:62] },
+		func(v *poolpb.Share) { v.TariBlockHash = strings.Repeat("00", 32) },
+		func(v *poolpb.Share) { v.TariBlockHash = strings.Repeat("zz", 32) },
+	} {
+		bad := proto.Clone(s).(*poolpb.Share)
+		change(bad)
+		if err := validateShare(bad); err == nil {
+			t.Fatal("invalid Tari finder accepted")
+		}
+	}
+	s.TariBlockHash, s.BlockHeight = "", 0
+	if err := validateShare(s); err != nil {
+		t.Fatalf("legacy share rejected: %v", err)
+	}
+}
+
+func TestRXMTariBlockHashValidation(t *testing.T) {
+	b := validBlock()
+	leg := "TARI"
+	b.MergeMineChain = &leg
+	b.Algo = poolpb.Algo_ALGO_RXM
+	for _, hash := range []string{"bad", strings.Repeat("zz", 32), strings.Repeat("00", 32)} {
+		b.Hash = hash
+		if err := validateBlock(b); err == nil {
+			t.Fatal("accepted placeholder Tari block hash")
+		}
+	}
+	b.Hash = strings.Repeat("AB", 32)
+	if err := validateBlock(b); err != nil {
+		t.Fatal(err)
 	}
 }

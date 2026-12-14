@@ -991,6 +991,7 @@ type repositoryAdapter struct {
 // types itself.
 func (a repositoryAdapter) InsertShare(ctx context.Context, s api.ShareRecord, bucketSize int64) error {
 	err := a.repo.InsertShare(ctx, db.Share{
+		TariBlockHash:  s.TariBlockHash,
 		Algo:           s.Algo,
 		Network:        s.Network,
 		PoolType:       s.PoolType,
@@ -1005,6 +1006,9 @@ func (a repositoryAdapter) InsertShare(ctx context.Context, s api.ShareRecord, b
 		Identifier:     s.Identifier,
 		TrustedShare:   s.TrustedShare,
 	}, bucketSize)
+	if errors.Is(err, db.ErrConflictingFinder) {
+		return api.ErrConflictingFinder
+	}
 	if err != nil && errors.Is(err, db.ErrAddressBanned) {
 		return fmt.Errorf("%w: %v", api.ErrAddressBanned, err)
 	}
@@ -1012,7 +1016,7 @@ func (a repositoryAdapter) InsertShare(ctx context.Context, s api.ShareRecord, b
 }
 
 func (a repositoryAdapter) InsertBlock(ctx context.Context, b api.BlockRecord) error {
-	return a.repo.InsertBlock(ctx, db.Block{
+	err := a.repo.InsertBlock(ctx, db.Block{
 		Algo:           b.Algo,
 		Network:        b.Network,
 		PoolType:       b.PoolType,
@@ -1027,6 +1031,10 @@ func (a repositoryAdapter) InsertBlock(ctx context.Context, b api.BlockRecord) e
 		PoolID:         b.PoolID,
 		MergeMineChain: b.MergeMineChain,
 	})
+	if errors.Is(err, db.ErrConflictingFinder) {
+		return api.ErrConflictingFinder
+	}
+	return err
 }
 
 // statsRepositoryAdapter adapts *db.Repository (whose MinerBalances/

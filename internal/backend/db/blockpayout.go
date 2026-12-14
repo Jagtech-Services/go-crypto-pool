@@ -135,6 +135,11 @@ type BlockCredit struct {
 // ApplyBlockPayout should record and apply it: which block, and the
 // full set of credits the payout calculation produced for it.
 type BlockPayoutRun struct {
+	PoolID int32
+	Hash   string
+	// Match the leg used to choose fee addresses against the source row.
+	// The ledger currency is still derived from that stored row.
+	MergeMineChain *string
 	// BlockID is the `blocks.id` this run pays out. This is the
 	// idempotency key — `block_payouts.block_id` is the primary key,
 	// so one block can have at most one payout run, ever.
@@ -456,10 +461,16 @@ func blockPayoutCurrency(ctx context.Context, tx pgx.Tx, run BlockPayoutRun) (st
 	// Bind the first claim to the same identity used to select shares.
 	// A syntactically valid network alone cannot establish ownership.
 	const stmt = `SELECT algo, merge_mine_chain FROM blocks
-        WHERE id = $1 AND algo = $2 AND network = $3 AND pool_type = $4 AND height = $5
-        FOR SHARE`
-	if err := tx.QueryRow(ctx, stmt, run.BlockID, run.Algo, run.Network, run.PoolType, run.Height).Scan(&algo, &mergeMineChain); err != nil {
+		WHERE id = $1 AND algo = $2 AND network = $3 AND pool_type = $4 AND height = $5
+		  AND merge_mine_chain IS NOT DISTINCT FROM $6
+		  AND valid AND NOT unlocked
+		  AND ($6::text IS NULL OR (lower(hash) = $7 AND pool_id = $8))
+		FOR SHARE`
+	if err := tx.QueryRow(ctx, stmt, run.BlockID, run.Algo, run.Network, run.PoolType, run.Height, run.MergeMineChain, run.Hash, run.PoolID).Scan(&algo, &mergeMineChain); err != nil {
 		return "", fmt.Errorf("db: applying block payout for block %d: checking block identity and currency: %w", run.BlockID, err)
+	}
+	if mergeMineChain != nil && (algo != "RXM" || *mergeMineChain != "TARI") {
+		return "", fmt.Errorf("db: unsupported merge-mine leg for block %d", run.BlockID)
 	}
 	ticker := currency.ForBlock(algo, mergeMineChain)
 	if ticker == "" {
