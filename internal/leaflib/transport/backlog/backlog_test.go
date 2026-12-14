@@ -45,18 +45,24 @@ type fakeTransport struct {
 	shareCalls int
 	blockCalls int
 	closed     bool
+	// Optional capture of successful deliveries by test identifier.
+	delivered map[string][]string
 }
 
 func newFakeTransport() *fakeTransport {
 	return &fakeTransport{failErr: errors.New("fake transport: simulated backend failure")}
 }
 
-func (f *fakeTransport) SubmitShare(_ context.Context, _ *poolpb.Share) error {
+func (f *fakeTransport) SubmitShare(_ context.Context, share *poolpb.Share) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.shareCalls++
 	if f.shareFailUntil < 0 || f.shareCalls <= f.shareFailUntil {
 		return f.failErr
+	}
+	if f.delivered != nil {
+		id := share.GetIdentifier()
+		f.delivered[id] = append(f.delivered[id], share.GetTariBlockHash())
 	}
 	return nil
 }
@@ -397,17 +403,10 @@ func TestBacklogTransport_RestartDurability(t *testing.T) {
 // the drain loop is running -- confirm no data race (go test -race)
 // and no double-ack/lost item.
 func TestBacklogTransport_ConcurrentSubmitShare_NoRaceNoLoss(t *testing.T) {
-	inner := newFakeTransport() // never fails -- isolates this test to the enqueue/concurrency path itself, not drain timing.
-	// Force every single SubmitShare through the backlog path by
-	// making SubmitShare fail exactly once each (first attempt) then
-	// succeed. Simpler/more deterministic: use a wrapper that always
-	// fails on first call per key isn't easy with the shared fake, so
-	// instead directly exercise enqueue() concurrency: many goroutines
-	// call SubmitShare against an inner that fails forever, and the
-	// drain loop (with a separate always-succeeding path after a
-	// short delay) drains them -- proving both concurrent enqueue
-	// safety AND concurrent drain safety together.
+	// Hold the backend offline until all shares enter the real disk queue.
+	inner := newFakeTransport()
 	inner.shareFailUntil = -1
+	inner.delivered = make(map[string][]string)
 
 	bt, err := New(inner, fastTestConfig(t, 64*1024*1024))
 	if err != nil {
@@ -417,6 +416,8 @@ func TestBacklogTransport_ConcurrentSubmitShare_NoRaceNoLoss(t *testing.T) {
 
 	const numGoroutines = 20
 	const perGoroutine = 10
+	const finder = "race-0-0"
+	const hash = "abababababababababababababababababababababababababababababababab"
 	var wg sync.WaitGroup
 	var enqueueErrs atomic.Int64
 	for g := 0; g < numGoroutines; g++ {
@@ -425,7 +426,11 @@ func TestBacklogTransport_ConcurrentSubmitShare_NoRaceNoLoss(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < perGoroutine; i++ {
 				id := fmt.Sprintf("race-%d-%d", g, i)
-				if err := bt.SubmitShare(context.Background(), testShare(id)); err != nil {
+				share := testShare(id)
+				if id == finder {
+					share.Algo, share.FoundBlock, share.TariBlockHash = poolpb.Algo_ALGO_RXM, true, hash
+				}
+				if err := bt.SubmitShare(context.Background(), share); err != nil {
 					enqueueErrs.Add(1)
 				}
 			}
@@ -447,9 +452,39 @@ func TestBacklogTransport_ConcurrentSubmitShare_NoRaceNoLoss(t *testing.T) {
 	// double-ack (which would under-count bytesUsed/depth below zero,
 	// already guarded defensively in release()) and no lost entry.
 	inner.setShareFailUntil(0)
-	waitFor(t, 5*time.Second, "all concurrently-enqueued shares drained", func() bool {
-		return testutilCounterVecTotal(t, bt.metrics.DrainedTotal, "share") == wantTotal
+	// The queue syncs every record. Keep a five-second stall limit without
+	// requiring 200 durable operations to meet one disk speed threshold.
+	var drained float64
+	lastProgress := time.Now()
+	waitFor(t, 30*time.Second, "all concurrently-enqueued shares drained", func() bool {
+		got := testutilCounterVecTotal(t, bt.metrics.DrainedTotal, "share")
+		if got < drained || got > wantTotal {
+			t.Fatalf("drain count changed from %v to %v, expected at most %v", drained, got, wantTotal)
+		}
+		if got > drained {
+			drained, lastProgress = got, time.Now()
+		} else if time.Since(lastProgress) > 5*time.Second {
+			t.Fatalf("drain stalled at %v of %v shares", drained, wantTotal)
+		}
+		return drained == wantTotal
 	})
+
+	// A duplicate and a missing share would cancel out in the totals.
+	// Check each delivery and the finder evidence after protobuf replay.
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	for g := range numGoroutines {
+		for i := range perGoroutine {
+			id := fmt.Sprintf("race-%d-%d", g, i)
+			want := ""
+			if id == finder {
+				want = hash
+			}
+			if got := inner.delivered[id]; len(got) != 1 || got[0] != want {
+				t.Fatalf("share %s delivered with hashes %q, want exactly [%q]", id, got, want)
+			}
+		}
+	}
 
 	bt.stateMu.Lock()
 	depth := bt.depthByKind[kindShare]
