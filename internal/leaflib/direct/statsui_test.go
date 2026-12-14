@@ -280,6 +280,36 @@ func TestServerStats_ReflectsRealBackendTransportHealth(t *testing.T) {
 	}
 }
 
+func TestServerStatsCoherentConcurrentForwards(t *testing.T) {
+	s := &Server{}
+	s.recordTransportSuccess("share")
+	const forwards = 2_000
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range forwards {
+			s.recordTransportError("block")
+			s.recordTransportSuccess("share")
+		}
+	}()
+	var previous uint64
+	for range forwards {
+		st := s.Stats()
+		if st.BackendHealthy != (st.BackendLastErrorKind == "share") ||
+			st.BackendLastCheckedAt.IsZero() || st.BackendErrorsTotal < previous ||
+			(!st.BackendHealthy && st.BackendErrorsTotal == 0) {
+			<-done
+			t.Fatalf("inconsistent backend snapshot: healthy=%t, kind=%q, at=%v, errors=%d",
+				st.BackendHealthy, st.BackendLastErrorKind, st.BackendLastCheckedAt, st.BackendErrorsTotal)
+		}
+		previous = st.BackendErrorsTotal
+	}
+	<-done
+	if st := s.Stats(); !st.BackendHealthy || st.BackendLastErrorKind != "share" || st.BackendErrorsTotal != forwards {
+		t.Fatalf("unexpected final backend snapshot: %+v", st)
+	}
+}
+
 func sprintfAddr(i int) string {
 	const letters = "0123456789"
 	if i < len(letters) {

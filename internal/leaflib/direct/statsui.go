@@ -165,14 +165,12 @@ func (s *Server) Stats() Stats {
 
 	sortSessionsByConnectedAt(st.Sessions)
 
-	st.BackendHealthy = s.transportOKSoFar.Load()
-	st.BackendErrorsTotal = s.transportErrorTotal.Load()
-	if kind, ok := s.lastTransportKind.Load().(string); ok {
-		st.BackendLastErrorKind = kind
-	}
-	if at, ok := s.lastTransportAt.Load().(time.Time); ok {
-		st.BackendLastCheckedAt = at
-	}
+	s.transportMu.Lock()
+	st.BackendHealthy = !s.transportFailed
+	st.BackendErrorsTotal = s.transportErrorTotal
+	st.BackendLastErrorKind = s.lastTransportKind
+	st.BackendLastCheckedAt = s.lastTransportAt
+	s.transportMu.Unlock()
 
 	return st
 }
