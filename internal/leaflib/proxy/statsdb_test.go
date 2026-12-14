@@ -148,34 +148,31 @@ func TestStatsDB_RunSampleLoop_InsertsAndPrunesOnEachTick(t *testing.T) {
 		t.Fatalf("seed InsertSamples: %v", err)
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	snapshotCalls := 0
 	snapshot := func(now time.Time) []MinerSample {
 		snapshotCalls++
+		// A second tick proves both SQL operations for the first tick
+		// finished, even when opening the SQLite file took longer than usual.
+		if snapshotCalls >= 2 {
+			cancel()
+			return nil
+		}
 		return []MinerSample{{Timestamp: now, Address: "fresh-addr", Port: "default", Difficulty: 42, HashrateHz: 1, ShareCount: 1}}
 	}
 
-	done := make(chan struct{})
-	go func() {
-		db.RunSampleLoop(runCtx, 10*time.Millisecond, snapshot)
-		close(done)
-	}()
-
-	// Give it a few ticks.
-	time.Sleep(60 * time.Millisecond)
-	cancel()
-	<-done
-
-	if snapshotCalls == 0 {
-		t.Fatal("expected RunSampleLoop to have called snapshot at least once")
+	db.RunSampleLoop(runCtx, time.Millisecond, snapshot)
+	if snapshotCalls < 2 {
+		t.Fatalf("sample loop stopped before completing a tick: %v", runCtx.Err())
 	}
 
 	freshHistory, err := db.History(ctx, "fresh-addr")
 	if err != nil {
 		t.Fatalf("History(fresh-addr): %v", err)
 	}
-	if len(freshHistory) == 0 {
-		t.Fatal("expected at least one inserted sample for fresh-addr")
+	if len(freshHistory) != 1 {
+		t.Fatalf("expected one inserted sample for fresh-addr, got %d", len(freshHistory))
 	}
 
 	oldHistory, err := db.History(ctx, "old-addr")
