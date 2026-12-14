@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -145,31 +146,23 @@ func TestServerStats_ReportsPerSessionAndAddressBreakdown(t *testing.T) {
 	}
 	spawn("addr-one")
 	spawn("addr-two")
+	// The harness accepts its connection asynchronously. Complete all
+	// three logins before reading the session and address counts together.
+	login(t, h, "addr-one")
 
 	st := h.server.Stats()
-	if st.ActiveSessions < 3 { // h's own login below + the two spawned
-		t.Errorf("ActiveSessions = %d, want >= 3", st.ActiveSessions)
+	if st.ActiveSessions != 3 {
+		t.Errorf("ActiveSessions = %d, want 3", st.ActiveSessions)
 	}
-	login(t, h, "addr-one") // h itself becomes a 3rd connected session
-
-	st = h.server.Stats()
-	foundOne, foundTwo := false, false
-	for _, ac := range st.MinersByAddress {
-		if ac.Address == realTariTestAddress("addr-one") {
-			foundOne = true
-			if ac.Count < 1 {
-				t.Errorf("addr-one count = %d, want >= 1", ac.Count)
-			}
-		}
-		if ac.Address == realTariTestAddress("addr-two") {
-			foundTwo = true
-		}
+	if len(st.Sessions) != 3 {
+		t.Errorf("Sessions snapshot length = %d, want 3", len(st.Sessions))
 	}
-	if !foundOne || !foundTwo {
-		t.Errorf("expected both addr-one and addr-two in MinersByAddress, got %#v", st.MinersByAddress)
+	want := []AddressCount{
+		{Address: realTariTestAddress("addr-one"), Count: 2},
+		{Address: realTariTestAddress("addr-two"), Count: 1},
 	}
-	if len(st.Sessions) < 3 {
-		t.Errorf("Sessions snapshot length = %d, want >= 3", len(st.Sessions))
+	if !slices.Equal(st.MinersByAddress, want) {
+		t.Errorf("MinersByAddress = %#v, want %#v", st.MinersByAddress, want)
 	}
 }
 
