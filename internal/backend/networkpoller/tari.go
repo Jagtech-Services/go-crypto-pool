@@ -5,40 +5,28 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
-	"github.com/Jagtech-Services/go-tari-lib/v3/nodeGRPC"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// tariNodeRPC is the narrow slice of go-tari-lib/v3's nodeGRPC
-// package-level API TariNetworkSource actually needs -- GetTipInfo
-// (real chain tip height/hash) and GetNetworkState (real per-algo
-// estimated hashrate). Exists purely so tests can inject a fake
-// without a real Tari base node, mirroring
-// internal/backend/chain.tariNodeRPC's identical role/rationale for
-// TariVerifier.
+// tariNodeRPC is the read-only subset needed by the network poller.
 type tariNodeRPC interface {
 	GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error)
 	GetNetworkState(ctx context.Context) (*tari_generated.GetNetworkStateResponse, error)
 }
 
-type tariNodeRPCAdapter struct{}
+type tariNodeRPCAdapter struct{ client tari_generated.BaseNodeClient }
 
-// GetTipInfo calls nodeGRPC's context-cancellable GetTipInfoCtx (see
-// internal/leaflib/solo/node.go for the same go-tari-lib/v3 v3.2.0
-// function).
-func (tariNodeRPCAdapter) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
-	return nodeGRPC.GetTipInfoCtx(ctx)
+func (a tariNodeRPCAdapter) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
+	return a.client.GetTipInfo(ctx, &tari_generated.Empty{})
 }
 
-// GetNetworkState has no ctx-cancellable variant in go-tari-lib/v3
-// v3.2.0's nodeGRPC package (unlike GetTipInfo) -- ctx is accepted
-// here to satisfy tariNodeRPC but is not passed through, since there
-// is nothing to pass it to.
-func (tariNodeRPCAdapter) GetNetworkState(ctx context.Context) (*tari_generated.GetNetworkStateResponse, error) {
-	return nodeGRPC.GetNetworkState()
+func (a tariNodeRPCAdapter) GetNetworkState(ctx context.Context) (*tari_generated.GetNetworkStateResponse, error) {
+	return a.client.GetNetworkState(ctx, &tari_generated.GetNetworkStateRequest{})
 }
 
 // TariAlgo identifies which of the three real Tari-merge-mined PoW
@@ -54,17 +42,8 @@ const (
 	TariAlgoSHA3X                    // ALGO_SHA3X
 )
 
-// TariNetworkSource is the production Source for ALGO_RXT/ALGO_C29/
-// ALGO_SHA3X, backed by a real Tari base node GRPC connection --
-// exactly the same nodeGRPC package-level singleton connection
-// internal/backend/chain.TariVerifier and
-// internal/leaflib/solo.GRPCNodeClient already use (see either's doc
-// comment for why only one InitNodeGRPC call's worth of address
-// should be live per process; cmd/backend's wiring calls
-// nodeGRPC.InitNodeGRPC exactly once with the SAME
-// GCPOOL_TARI_GRPC_ADDR the unlocker's TariVerifier is configured
-// against, so this Source and that Verifier safely share the one
-// connection).
+// TariNetworkSource uses the same gRPC client as the block verifier.
+// Each poll owns its request context and has a separate deadline.
 //
 // Two real GRPC calls make up one fetch:
 //
@@ -112,14 +91,9 @@ type TariNetworkSource struct {
 	algo TariAlgo
 }
 
-// NewTariNetworkSource returns a TariNetworkSource for algo, backed
-// by the real, already-initialized nodeGRPC package-level connection
-// (see nodeGRPC.InitNodeGRPC -- this constructor does NOT call it
-// itself; the caller, cmd/backend, is responsible for calling it
-// exactly once, exactly as TariVerifier's own constructor already
-// documents).
-func NewTariNetworkSource(algo TariAlgo) *TariNetworkSource {
-	return &TariNetworkSource{rpc: tariNodeRPCAdapter{}, algo: algo}
+// NewTariNetworkSource shares the caller's node connection.
+func NewTariNetworkSource(client tari_generated.BaseNodeClient, algo TariAlgo) *TariNetworkSource {
+	return &TariNetworkSource{rpc: tariNodeRPCAdapter{client: client}, algo: algo}
 }
 
 // newTariNetworkSourceWithRPC is the test seam.
@@ -127,17 +101,11 @@ func newTariNetworkSourceWithRPC(rpc tariNodeRPC, algo TariAlgo) *TariNetworkSou
 	return &TariNetworkSource{rpc: rpc, algo: algo}
 }
 
-// FetchNetworkState implements Source for Tari. ctx is a real,
-// already-in-scope context (the poll loop's own per-cycle ctx) and is
-// threaded through to s.rpc.GetTipInfo, which (via
-// tariNodeRPCAdapter) calls go-tari-lib/v3 v3.2.0's context-
-// cancellable nodeGRPC.GetTipInfoCtx, so a canceled/timed-out ctx
-// genuinely cancels that in-flight call rather than this method
-// waiting on it unbounded. GetNetworkState has no such ctx-
-// cancellable variant in this version (see tariNodeRPCAdapter) —
-// ctx is still threaded to s.rpc.GetNetworkState for interface
-// consistency, but that call cannot itself be canceled early.
+// FetchNetworkState bounds both reads together. Parent cancellation
+// interrupts either in-flight call.
 func (s *TariNetworkSource) FetchNetworkState(ctx context.Context) (State, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	tip, err := s.rpc.GetTipInfo(ctx)
 	if err != nil {
 		return State{}, fmt.Errorf("networkpoller: tari: GetTipInfo: %w", err)

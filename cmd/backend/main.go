@@ -105,20 +105,21 @@
 //	                         "30m" from insertion. Set "0" to disable.
 //	                         Immature blocks, lagging nodes, verifier
 //	                         errors and failed payouts keep retrying.
+//
+// RXM/Tari rewards require a configured Tari wallet, Tari operator address
+// and confirmed wallet receipt. This does not add a transfer target.
+//
 //	GCPOOL_PAYOUT_TARI_FEE_ADDRESS (optional) pool operator
 //	                         fee-collection payment address for
-//	                         Tari-family algos (RXT/C29/SHA3X).
+//	                         RXT/C29/SHA3X and RXM/XTM. The RXM
+//	                         leg also needs a canonical RandomXM
+//	                         find and a confirmed wallet receipt.
 //	GCPOOL_PAYOUT_MONERO_FEE_ADDRESS (optional) pool operator
-//	                         fee-collection payment address for RXM.
-//	                         When either is set, every block the
-//	                         unlocker marks matured for that coin
-//	                         family also triggers a real
-//	                         internal/backend/payout.Calculator
-//	                         PPS/PPLNS/Solo payout cycle for that
-//	                         block, crediting miner balances. When
-//	                         unset, blocks still mature/unlock
-//	                         correctly — they are simply never
-//	                         auto-paid out. See
+//	                         fee-collection payment address for RXM/XMR.
+//	                         A primary family without a fee address
+//	                         still matures without automatic credits.
+//	                         Auxiliary RXM/Tari finds stay pending
+//	                         until the credit requirements are met. See
 //	                         buildPayoutCalculator's doc comment for
 //	                         the rest of this feature's env vars
 //	                         (GCPOOL_PAYOUT_TARI_DONATION_ADDRESS,
@@ -242,6 +243,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/net/netutil"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/addressmap"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/api"
@@ -266,6 +269,7 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/cfgfile"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 )
 
 const defaultListenAddr = ":8080"
@@ -587,6 +591,18 @@ func loadConfig() (config, error) {
 		return v
 	}
 
+	checkedPayoutFloat := func(key string, def float64) float64 {
+		raw := os.Getenv(key)
+		if raw == "" {
+			return def
+		}
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			envErrs = append(envErrs, fmt.Errorf("%s must be numeric: %w", key, err))
+		}
+		return value
+	}
+
 	flag.StringVar(&cfg.dbDSN, "db-dsn", envOr("GCPOOL_DB_DSN", ""), "(required) Postgres DSN, e.g. \"postgres://user:pass@host:5432/db?sslmode=disable\". Env: GCPOOL_DB_DSN")
 	flag.StringVar(&cfg.listenAddr, "listen-addr", envOr("GCPOOL_LISTEN_ADDR", defaultListenAddr), "HTTP listen address. Env: GCPOOL_LISTEN_ADDR")
 	flag.StringVar(&cfg.metricsListenAddr, "metrics-listen-addr", envOr("GCPOOL_METRICS_LISTEN_ADDR", defaultMetricsListenAddr), "HTTP listen address for GET /metrics ONLY -- deliberately separate from -listen-addr (see PROD_HARDENING_REVIEW.md finding #12: /metrics exposes wallet_balance_atomic, the real hot-wallet balance, and must not share a public listener with share/block ingestion). Defaults to loopback-only, matching the leaf binaries' own -metrics-listen-address convention. Empty disables the /metrics endpoint entirely. Env: GCPOOL_METRICS_LISTEN_ADDR")
@@ -611,17 +627,17 @@ func loadConfig() (config, error) {
 
 	flag.DurationVar(&cfg.networkPollerPollInterval, "network-poller-poll-interval", envOrDuration("GCPOOL_NETWORK_POLLER_POLL_INTERVAL", defaultNetworkPollerInterval), "how often the network-state poller re-checks the real upstream chain(s) configured via -tari-grpc-addr/-monero-rpc-addr. Env: GCPOOL_NETWORK_POLLER_POLL_INTERVAL")
 
-	flag.StringVar(&cfg.payoutTariFeeAddress, "payout-tari-fee-address", envOr("GCPOOL_PAYOUT_TARI_FEE_ADDRESS", ""), "pool operator fee-collection payment address for Tari-family algos (RXT/C29/SHA3X). When set, every matured Tari-family block also triggers a real payout cycle for that block, crediting miner balances. When unset, Tari-family blocks still mature/unlock correctly, they are simply never auto-paid out. Env: GCPOOL_PAYOUT_TARI_FEE_ADDRESS")
-	flag.StringVar(&cfg.payoutMoneroFeeAddress, "payout-monero-fee-address", envOr("GCPOOL_PAYOUT_MONERO_FEE_ADDRESS", ""), "pool operator fee-collection payment address for RXM (Monero). When set, every matured RXM block also triggers a real payout cycle for that block, crediting miner balances. When unset, RXM blocks still mature/unlock correctly, they are simply never auto-paid out. Env: GCPOOL_PAYOUT_MONERO_FEE_ADDRESS")
+	flag.StringVar(&cfg.payoutTariFeeAddress, "payout-tari-fee-address", envOr("GCPOOL_PAYOUT_TARI_FEE_ADDRESS", ""), "XTM fee address for native RXT/C29/SHA3X balance credits and verified RXM/Tari finds. RXM/Tari also requires a matching wallet receipt and never initiates transfers. Env: GCPOOL_PAYOUT_TARI_FEE_ADDRESS")
+	flag.StringVar(&cfg.payoutMoneroFeeAddress, "payout-monero-fee-address", envOr("GCPOOL_PAYOUT_MONERO_FEE_ADDRESS", ""), "XMR fee address for primary RXM balance credits. Without it, primary RXM blocks mature without automatic credits. Env: GCPOOL_PAYOUT_MONERO_FEE_ADDRESS")
 	flag.StringVar(&cfg.payoutTariDonationAddress, "payout-tari-donation-address", envOr("GCPOOL_PAYOUT_TARI_DONATION_ADDRESS", ""), "donation address for Tari-family (RXT/C29/SHA3X) payout cycles. Env: GCPOOL_PAYOUT_TARI_DONATION_ADDRESS")
 	flag.StringVar(&cfg.payoutMoneroDonationAddress, "payout-monero-donation-address", envOr("GCPOOL_PAYOUT_MONERO_DONATION_ADDRESS", ""), "donation address for RXM (Monero) payout cycles. Env: GCPOOL_PAYOUT_MONERO_DONATION_ADDRESS")
 	flag.StringVar(&cfg.payoutExtraFeeAddressesRaw, "payout-extra-fee-addresses", envOr("GCPOOL_PAYOUT_EXTRA_FEE_ADDRESSES", ""), "comma-separated TICKER=address pairs of pool operator fee-collection addresses for standalone monerod-family coins from internal/coinprofile.Registry (e.g. \"ARQ=ar2...,XEQ=Tvz...\") -- each coin is independent and needs its own address (see -payout-monero-fee-address's doc comment for why RXM's Monero address cannot be shared). Env: GCPOOL_PAYOUT_EXTRA_FEE_ADDRESSES")
 	flag.StringVar(&cfg.payoutExtraDonationAddressesRaw, "payout-extra-donation-addresses", envOr("GCPOOL_PAYOUT_EXTRA_DONATION_ADDRESSES", ""), "comma-separated TICKER=address pairs of donation addresses for the same standalone monerod-family coins as -payout-extra-fee-addresses. Env: GCPOOL_PAYOUT_EXTRA_DONATION_ADDRESSES")
-	flag.Float64Var(&cfg.payoutPPSFeePercent, "payout-pps-fee-percent", envOrFloat64("GCPOOL_PAYOUT_PPS_FEE_PERCENT", 0), "PPS pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_PPS_FEE_PERCENT")
-	flag.Float64Var(&cfg.payoutPPLNSFeePercent, "payout-pplns-fee-percent", envOrFloat64("GCPOOL_PAYOUT_PPLNS_FEE_PERCENT", 0), "PPLNS pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_PPLNS_FEE_PERCENT")
-	flag.Float64Var(&cfg.payoutSoloFeePercent, "payout-solo-fee-percent", envOrFloat64("GCPOOL_PAYOUT_SOLO_FEE_PERCENT", 0), "Solo pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_SOLO_FEE_PERCENT")
-	flag.Float64Var(&cfg.payoutDonationPercent, "payout-donation-percent", envOrFloat64("GCPOOL_PAYOUT_DONATION_PERCENT", 0), "donation split percentage (0-100) of each fee cut routed to -payout-tari-donation-address/-payout-monero-donation-address, shared across coin families. Env: GCPOOL_PAYOUT_DONATION_PERCENT")
-	flag.Float64Var(&cfg.payoutPPLNSShareMulti, "payout-pplns-share-multi", envOrFloat64("GCPOOL_PAYOUT_PPLNS_SHARE_MULTI", defaultPPLNSShareMulti), "PPLNS window multiplier. A placeholder, operator-tunable value -- see payout.Config's doc comment. Env: GCPOOL_PAYOUT_PPLNS_SHARE_MULTI")
+	flag.Float64Var(&cfg.payoutPPSFeePercent, "payout-pps-fee-percent", checkedPayoutFloat("GCPOOL_PAYOUT_PPS_FEE_PERCENT", 0), "PPS pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_PPS_FEE_PERCENT")
+	flag.Float64Var(&cfg.payoutPPLNSFeePercent, "payout-pplns-fee-percent", checkedPayoutFloat("GCPOOL_PAYOUT_PPLNS_FEE_PERCENT", 0), "PPLNS pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_PPLNS_FEE_PERCENT")
+	flag.Float64Var(&cfg.payoutSoloFeePercent, "payout-solo-fee-percent", checkedPayoutFloat("GCPOOL_PAYOUT_SOLO_FEE_PERCENT", 0), "Solo pool-type operator fee percentage (0-100). Env: GCPOOL_PAYOUT_SOLO_FEE_PERCENT")
+	flag.Float64Var(&cfg.payoutDonationPercent, "payout-donation-percent", checkedPayoutFloat("GCPOOL_PAYOUT_DONATION_PERCENT", 0), "donation split percentage (0-100) of each fee cut routed to -payout-tari-donation-address/-payout-monero-donation-address, shared across coin families. Env: GCPOOL_PAYOUT_DONATION_PERCENT")
+	flag.Float64Var(&cfg.payoutPPLNSShareMulti, "payout-pplns-share-multi", checkedPayoutFloat("GCPOOL_PAYOUT_PPLNS_SHARE_MULTI", defaultPPLNSShareMulti), "PPLNS window multiplier. A placeholder, operator-tunable value -- see payout.Config's doc comment. Env: GCPOOL_PAYOUT_PPLNS_SHARE_MULTI")
 
 	flag.DurationVar(&cfg.retentionPollInterval, "retention-poll-interval", envOrDuration("GCPOOL_RETENTION_POLL_INTERVAL", defaultRetentionPollInterval), "how often the retention job re-evaluates every target. Only consulted if at least one retention window is configured. Env: GCPOOL_RETENTION_POLL_INTERVAL")
 	flag.Int64Var(&cfg.retentionBlocks, "retention-blocks", envOrInt64("GCPOOL_RETENTION_BLOCKS", 0), "the DEFAULT retention window, in block-height units, applied to every (algo, pool_type) combination in db.ValidAlgos x db.ValidPoolTypes that does not have a more specific GCPOOL_RETENTION_<ALGO>_<POOL_TYPE>_BLOCKS override (env-var-only, not a flag -- see this file's package doc comment). 0 (or unset) means no default. Env: GCPOOL_RETENTION_BLOCKS")
@@ -635,7 +651,7 @@ func loadConfig() (config, error) {
 	flag.IntVar(&cfg.disburseMaxDestinationsPerBatch, "disburse-max-destinations-per-batch", envOrInt("GCPOOL_DISBURSE_MAX_DESTINATIONS_PER_BATCH", defaultDisburseMaxDestinationsPerBatch), "cap on destinations per real Transfer call, for the Monero disbursement engine only (the Tari engine hardcodes 1, see buildTariDisburseEngine's doc comment). Env: GCPOOL_DISBURSE_MAX_DESTINATIONS_PER_BATCH")
 	flag.DurationVar(&cfg.disbursePollInterval, "disburse-poll-interval", envOrDuration("GCPOOL_DISBURSE_POLL_INTERVAL", defaultDisbursePollInterval), "how often the disbursement engine(s) run a cycle. Shared by both the Monero and Tari disbursement engines. Env: GCPOOL_DISBURSE_POLL_INTERVAL")
 
-	flag.StringVar(&cfg.tariWalletGRPCAddr, "tari-wallet-grpc-addr", envOr("GCPOOL_TARI_WALLET_GRPC_ADDR", ""), "address (host:port) of a real Tari console/base wallet GRPC endpoint. When set, enables the Tari payout disbursement engine. Env: GCPOOL_TARI_WALLET_GRPC_ADDR")
+	flag.StringVar(&cfg.tariWalletGRPCAddr, "tari-wallet-grpc-addr", envOr("GCPOOL_TARI_WALLET_GRPC_ADDR", ""), "Tari wallet gRPC endpoint (host:port). Enables native RXT/C29/SHA3X transfers and read-only receipt checks for RXM/XTM. Env: GCPOOL_TARI_WALLET_GRPC_ADDR")
 	flag.Uint64Var(&cfg.tariWalletFeePerGram, "tari-wallet-fee-per-gram", envOrUint64("GCPOOL_TARI_WALLET_FEE_PER_GRAM", 0), "default fee_per_gram for a Transfer whose Priority is zero. 0 (or unset) leaves wallet.NewTariWalletGRPC's own package default in effect. Env: GCPOOL_TARI_WALLET_FEE_PER_GRAM")
 
 	flag.DurationVar(&cfg.walletStatsPollInterval, "wallet-stats-poll-interval", envOrDuration("GCPOOL_WALLET_STATS_POLL_INTERVAL", defaultWalletStatsPollInterval), "how often the wallet-stats poller calls GetBalance on every configured wallet. Only consulted if at least one wallet RPC is configured. Env: GCPOOL_WALLET_STATS_POLL_INTERVAL")
@@ -1816,11 +1832,31 @@ func (t payoutTrigger) TriggerPayout(ctx context.Context, b unlocker.Block) erro
 	return nil
 }
 
-// tariAlgos is every algo string mined against a Tari base node —
-// mirrors internal/leaflib/solo/node.go's tariPowAlgo grouping exactly
-// (SHA3X, C29, RXT all speak to the same base node GRPC surface; only
-// RXM is Monero).
+// wireAuxiliaryReceipt keeps an absent concrete wallet out of the interface.
+// Merely running a Monero payout calculator never opts into XTM credits.
+func wireAuxiliaryReceipt(out *unlocker.Config, cfg config, client *wallet.TariWalletGRPC) {
+	if client != nil && strings.TrimSpace(cfg.payoutTariFeeAddress) != "" {
+		out.AuxiliaryReceipt = client
+	}
+}
+
+// Only native Tari algorithms have an automatic XTM transfer route.
 var tariAlgos = []string{"RXT", "C29", "SHA3X"}
+
+func tariDisburseTargets(network string) []disburse.Target {
+	targets := make([]disburse.Target, 0, len(tariAlgos))
+	for _, algo := range tariAlgos {
+		targets = append(targets, disburse.Target{Algo: algo, Network: network, Currency: "XTM"})
+	}
+	return targets
+}
+
+// dialTariNode preserves the transport and 16 MiB block response limit of
+// the Tari SDK. One connection is owned by run and shared by all readers.
+func dialTariNode(address string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16*1024*1024)))
+}
 
 // buildUnlockerConfig reads cfg's tariGRPCAddr/moneroRPCAddr/
 // unlocker* fields (see this file's package doc comment for the
@@ -1829,7 +1865,7 @@ var tariAlgos = []string{"RXT", "C29", "SHA3X"}
 // unlocker.Config plus whether any verifier was actually configured
 // (ok == false means the caller should not start the unlocker at all
 // — see run()).
-func buildUnlockerConfig(cfg config, debug *leaflib.DebugLogger) (out unlocker.Config, ok bool, err error) {
+func buildUnlockerConfig(cfg config, node tari_generated.BaseNodeClient, debug *leaflib.DebugLogger) (out unlocker.Config, ok bool, err error) {
 	out.Coins = map[string]unlocker.CoinConfig{}
 	out.MergeMineChainVerifiers = map[string]unlocker.CoinConfig{}
 	out.PollInterval = cfg.unlockerPollInterval
@@ -1837,23 +1873,22 @@ func buildUnlockerConfig(cfg config, debug *leaflib.DebugLogger) (out unlocker.C
 	out.Debug = debug
 
 	if cfg.tariGRPCAddr != "" {
-		verifier, err := chain.NewTariVerifier(cfg.tariGRPCAddr)
-		if err != nil {
-			return out, false, fmt.Errorf("connecting to Tari base node GRPC at %s: %w", cfg.tariGRPCAddr, err)
+		if node == nil {
+			return out, false, fmt.Errorf("Tari node client is required for block verification")
 		}
+		verifier := chain.NewTariVerifier(node)
 		for _, algo := range tariAlgos {
-			out.Coins[algo] = unlocker.CoinConfig{Verifier: verifier, MaturityDepth: cfg.unlockerTariMaturity}
+			native, err := verifier.NativeLeg(algo)
+			if err != nil {
+				return out, false, err
+			}
+			out.Coins[algo] = unlocker.CoinConfig{Verifier: native, MaturityDepth: cfg.unlockerTariMaturity}
 		}
-		// The SAME Tari base node GRPC verifier ALSO covers ALGO_RXM
-		// blocks rows whose merge_mine_chain is "TARI" -- the
-		// secondary, merge-mined-chain leg of an RXM find (see
-		// internal/proto.Block.merge_mine_chain's doc comment and
-		// internal/backend/unlocker's merge_mine_chain-keyed
-		// dispatch). This is genuinely the SAME chain/verifier the
-		// tariAlgos loop above already configures for RXT/C29/SHA3X
-		// -- a Tari block is a Tari block regardless of which algo's
-		// leaf happened to submit it.
-		out.MergeMineChainVerifiers["TARI"] = unlocker.CoinConfig{Verifier: verifier, MaturityDepth: cfg.unlockerTariMaturity}
+		// RXM submissions carry a Monero job height even on the Tari leg.
+		// Poll that leg when only Tari is configured. The primary stays
+		// pending unless the Monero configuration below supplies a verifier.
+		out.Coins["RXM"] = unlocker.CoinConfig{}
+		out.MergeMineChainVerifiers["TARI"] = unlocker.CoinConfig{Verifier: verifier.MergeMinedLeg(), MaturityDepth: cfg.unlockerTariMaturity}
 		ok = true
 	}
 
@@ -1886,14 +1921,8 @@ func sortedKeys(m map[string]unlocker.CoinConfig) []string {
 // the poller at all -- mirrors buildUnlockerConfig's own opt-in
 // story exactly).
 //
-// Deliberately does NOT call nodeGRPC.InitNodeGRPC itself: when
-// cfg.tariGRPCAddr is set, buildUnlockerConfig's own
-// chain.NewTariVerifier call already does so exactly once (see
-// networkpoller.TariNetworkSource's doc comment for why only one
-// InitNodeGRPC call's worth of address should be live per process),
-// and run() below only calls this function after buildUnlockerConfig
-// has already run.
-func buildNetworkPollerConfig(cfg config, network poolpb.Network, m *metrics.Metrics, debug *leaflib.DebugLogger) (out networkpoller.Config, ok bool, err error) {
+// The poller and chain verifiers share a client and separate RPC contexts.
+func buildNetworkPollerConfig(cfg config, network poolpb.Network, node tari_generated.BaseNodeClient, m *metrics.Metrics, debug *leaflib.DebugLogger) (out networkpoller.Config, ok bool, err error) {
 	out.PollInterval = cfg.networkPollerPollInterval
 	out.Debug = debug
 	out.Metrics = m
@@ -1901,10 +1930,13 @@ func buildNetworkPollerConfig(cfg config, network poolpb.Network, m *metrics.Met
 	netStr := networkDBString(network)
 
 	if cfg.tariGRPCAddr != "" {
+		if node == nil {
+			return out, false, fmt.Errorf("Tari node client is required for network polling")
+		}
 		out.Targets = append(out.Targets,
-			networkpoller.Target{Algo: "RXT", Network: netStr, Source: networkpoller.NewTariNetworkSource(networkpoller.TariAlgoRandomX)},
-			networkpoller.Target{Algo: "C29", Network: netStr, Source: networkpoller.NewTariNetworkSource(networkpoller.TariAlgoCuckaroo)},
-			networkpoller.Target{Algo: "SHA3X", Network: netStr, Source: networkpoller.NewTariNetworkSource(networkpoller.TariAlgoSHA3X)},
+			networkpoller.Target{Algo: "RXT", Network: netStr, Source: networkpoller.NewTariNetworkSource(node, networkpoller.TariAlgoRandomX)},
+			networkpoller.Target{Algo: "C29", Network: netStr, Source: networkpoller.NewTariNetworkSource(node, networkpoller.TariAlgoCuckaroo)},
+			networkpoller.Target{Algo: "SHA3X", Network: netStr, Source: networkpoller.NewTariNetworkSource(node, networkpoller.TariAlgoSHA3X)},
 		)
 		ok = true
 	}
@@ -1920,25 +1952,17 @@ func buildNetworkPollerConfig(cfg config, network poolpb.Network, m *metrics.Met
 // buildPayoutCalculator reads cfg's payout* fields (see this file's
 // package doc comment for the underlying GCPOOL_PAYOUT_* env vars)
 // and returns a ready-to-use *payout.Calculator plus whether payout
-// calculation should actually be wired into the unlocker's
-// matured-block trigger (ok == false when NEITHER
-// cfg.payoutTariFeeAddress NOR cfg.payoutMoneroFeeAddress is set — a
-// deployment that hasn't configured any fee address yet gets correct
-// chain-maturity tracking out of the unlocker alone, exactly
-// mirroring buildUnlockerConfig's own opt-in story for
-// cfg.tariGRPCAddr/cfg.moneroRPCAddr). A deployment may enable only
-// one coin family (e.g. Tari-only) by setting just that family's fee
-// address; the payout.Calculator itself refuses (via
-// payout.addressesForAlgo) to process an algo whose family's fee
-// address was never configured.
+// calculation is enabled for at least one coin family. The trigger
+// checks each primary family independently. The unlocker also checks
+// wallet evidence before any auxiliary payout.
 //
 //	GCPOOL_PAYOUT_TARI_FEE_ADDRESS   (required to enable Tari-family
 //	                                 payout) pool operator
 //	                                 fee-collection address for
-//	                                 RXT/C29/SHA3X.
+//	                                 RXT/C29/SHA3X and RXM/XTM.
 //	GCPOOL_PAYOUT_MONERO_FEE_ADDRESS (required to enable Monero
 //	                                 payout) pool operator
-//	                                 fee-collection address for RXM.
+//	                                 fee-collection address for RXM/XMR.
 //	GCPOOL_PAYOUT_TARI_DONATION_ADDRESS,
 //	GCPOOL_PAYOUT_MONERO_DONATION_ADDRESS (optional) per-coin-family
 //	                                 donation addresses.
@@ -1986,6 +2010,9 @@ func buildPayoutCalculator(cfg config, repo *db.Repository, network poolpb.Netwo
 		Metrics:                m,
 	}
 
+	if err := pcfg.Validate(); err != nil {
+		return nil, false, err
+	}
 	return payout.New(payoutRepositoryAdapter{repo: repo, network: networkDBString(network)}, pcfg), true, nil
 }
 
@@ -2335,7 +2362,7 @@ func buildDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics, de
 //	                                  ambiguous "did the coin move?"
 //	                                  incident this whole change
 //	                                  exists to avoid.
-func buildTariDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics, debug *leaflib.DebugLogger) (engine *disburse.Engine, walletClient wallet.WalletClient, interval time.Duration, ok bool, err error) {
+func buildTariDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics, debug *leaflib.DebugLogger) (engine *disburse.Engine, walletClient *wallet.TariWalletGRPC, interval time.Duration, ok bool, err error) {
 	if cfg.tariWalletGRPCAddr == "" {
 		return nil, nil, 0, false, nil
 	}
@@ -2344,11 +2371,10 @@ func buildTariDisburseEngine(cfg config, repo *db.Repository, m *metrics.Metrics
 	if cfg.tariWalletFeePerGram != 0 {
 		opts = append(opts, wallet.WithFeePerGram(cfg.tariWalletFeePerGram))
 	}
-	tariWalletClient, err := wallet.NewTariWalletGRPC(cfg.tariWalletGRPCAddr, opts...)
+	walletClient, err = wallet.NewTariWalletGRPC(cfg.tariWalletGRPCAddr, opts...)
 	if err != nil {
 		return nil, nil, 0, false, fmt.Errorf("connecting to Tari wallet GRPC at %s: %w", cfg.tariWalletGRPCAddr, err)
 	}
-	walletClient = tariWalletClient
 
 	amounts := cfg.amountsFor("XTM")
 	dcfg := disburse.Config{
@@ -3223,7 +3249,16 @@ func run(cfg config) error {
 		MaturityDepth:          cfg.unlockerTariMaturity,
 	})
 
-	unlockerCfg, unlockerEnabled, err := buildUnlockerConfig(cfg, debugLogger)
+	var tariNode tari_generated.BaseNodeClient
+	if cfg.tariGRPCAddr != "" {
+		conn, err := dialTariNode(cfg.tariGRPCAddr)
+		if err != nil {
+			return fmt.Errorf("connecting to Tari base node: %w", err)
+		}
+		defer conn.Close()
+		tariNode = tari_generated.NewBaseNodeClient(conn)
+	}
+	unlockerCfg, unlockerEnabled, err := buildUnlockerConfig(cfg, tariNode, debugLogger)
 	if err != nil {
 		return fmt.Errorf("configuring block unlocker: %w", err)
 	}
@@ -3232,6 +3267,19 @@ func run(cfg config) error {
 	payoutCalc, payoutEnabled, err := buildPayoutCalculator(cfg, repo, network, m)
 	if err != nil {
 		return fmt.Errorf("configuring payout calculator: %w", err)
+	}
+	// Construct the existing wallet before starting the unlocker. RXM only
+	// receives the read-only proof interface. Transfer targets stay native.
+	tariDisburseEngine, tariWalletClient, tariDisburseInterval, tariDisburseEnabled, err := buildTariDisburseEngine(cfg, repo, m, debugLogger)
+	if err != nil {
+		return fmt.Errorf("configuring Tari payout disbursement engine: %w", err)
+	}
+	if tariWalletClient != nil {
+		defer tariWalletClient.Close()
+	}
+	wireAuxiliaryReceipt(&unlockerCfg, cfg, tariWalletClient)
+	if cfg.tariGRPCAddr != "" && unlockerCfg.AuxiliaryReceipt == nil {
+		log.Print("backend: RXM/Tari rewards will remain pending without a Tari wallet and Tari fee address")
 	}
 	if payoutEnabled {
 		unlockerCfg.PayoutTrigger = payoutTrigger{calc: payoutCalc, network: networkDBString(network)}
@@ -3242,7 +3290,7 @@ func run(cfg config) error {
 		// halts.
 		logUnresolvedBlockPayouts(ctx, repo)
 	} else {
-		log.Print("backend: payout calculation disabled (neither GCPOOL_PAYOUT_TARI_FEE_ADDRESS nor GCPOOL_PAYOUT_MONERO_FEE_ADDRESS set); blocks will still be marked matured/unlocked, just never auto-paid out")
+		log.Print("backend: payout calculation disabled (neither GCPOOL_PAYOUT_TARI_FEE_ADDRESS nor GCPOOL_PAYOUT_MONERO_FEE_ADDRESS set); primary blocks still mature, RXM/Tari rewards remain pending")
 	}
 
 	if unlockerEnabled {
@@ -3253,13 +3301,7 @@ func run(cfg config) error {
 		log.Print("backend: block unlocker disabled (neither GCPOOL_TARI_GRPC_ADDR nor GCPOOL_MONERO_RPC_ADDR is set)")
 	}
 
-	// networkPollerCfg/networkPollerEnabled: the real, live upstream
-	// chain-state poll loop (internal/backend/networkpoller) --
-	// deliberately built AFTER buildUnlockerConfig/unlockerEnabled
-	// above, since that call is what performs this process' one
-	// real nodeGRPC.InitNodeGRPC call for GCPOOL_TARI_GRPC_ADDR (see
-	// buildNetworkPollerConfig's own doc comment).
-	networkPollerCfg, networkPollerEnabled, err := buildNetworkPollerConfig(cfg, network, m, debugLogger)
+	networkPollerCfg, networkPollerEnabled, err := buildNetworkPollerConfig(cfg, network, tariNode, m, debugLogger)
 	if err != nil {
 		return fmt.Errorf("configuring network-state poller: %w", err)
 	}
@@ -3306,18 +3348,8 @@ func run(cfg config) error {
 		log.Print("backend: payout disbursement engine disabled (GCPOOL_MONERO_WALLET_RPC_ADDR not set); pending_balance will still accrue, it just won't be auto-paid out on-chain")
 	}
 
-	tariDisburseEngine, tariWalletClient, tariDisburseInterval, tariDisburseEnabled, err := buildTariDisburseEngine(cfg, repo, m, debugLogger)
-	if err != nil {
-		return fmt.Errorf("configuring Tari payout disbursement engine: %w", err)
-	}
 	if tariDisburseEnabled {
-		targets := make([]disburse.Target, 0, len(tariAlgos))
-		for _, algo := range tariAlgos {
-			// Currency: "XTM" for every Tari-family algo -- these
-			// never have any other leg/currency (see
-			// migrations/0014_balance_payouts_currency.up.sql).
-			targets = append(targets, disburse.Target{Algo: algo, Network: networkDBString(network), Currency: "XTM"})
-		}
+		targets := tariDisburseTargets(networkDBString(network))
 		if err := startDisburseLoop(ctx, tariDisburseEngine, "Tari payout disbursement engine (max 1 destination/batch, see buildTariDisburseEngine)", targets, tariDisburseInterval); err != nil {
 			return err
 		}
@@ -3360,16 +3392,8 @@ func run(cfg config) error {
 		for _, algo := range tariAlgos {
 			walletStatsTargets = append(walletStatsTargets, walletStatsTarget{algo: algo, network: networkDBString(network), currency: "XTM", client: tariWalletClient})
 		}
-		// ALGO_RXM's secondary/Tari leg (see
-		// migrations/0012_blocks_merge_mine_chain.up.sql and
-		// migrations/0014_balance_payouts_currency.up.sql) is paid
-		// out of THIS SAME Tari wallet gRPC connection, not the
-		// Monero one above -- a genuinely separate real wallet from
-		// RXM's primary/XMR leg, which previously had no wallet
-		// target registered here at all. currency: "XTM" (not
-		// "XMR") is what keeps this series distinct from the RXM/XMR
-		// one on the shared WalletBalance/WalletBalancePollErrorsTotal
-		// gauges above, even though both share the algo="RXM" label.
+		// RXM/XTM uses this wallet for receipt checks and metrics only.
+		// The primary RXM/XMR series belongs to the Monero wallet.
 		walletStatsTargets = append(walletStatsTargets, walletStatsTarget{algo: "RXM", network: networkDBString(network), currency: "XTM", client: tariWalletClient})
 	}
 	if len(coinWalletClients) > 0 {

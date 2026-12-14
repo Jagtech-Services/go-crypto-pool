@@ -796,6 +796,11 @@ func TestLoadConfig_FailsFastOnMalformedMoneyEnvVars(t *testing.T) {
 			wantIn: "GCPOOL_FORCE_PAYOUT_FEE_ATOMIC",
 		},
 		{
+			name:   "GCPOOL_PAYOUT_PPS_FEE_PERCENT",
+			env:    map[string]string{"GCPOOL_PAYOUT_PPS_FEE_PERCENT": "not-a-percent"},
+			wantIn: "GCPOOL_PAYOUT_PPS_FEE_PERCENT",
+		},
+		{
 			name:   "GCPOOL_UNLOCKER_POLL_INTERVAL",
 			env:    map[string]string{"GCPOOL_UNLOCKER_POLL_INTERVAL": "not-a-duration"},
 			wantIn: "GCPOOL_UNLOCKER_POLL_INTERVAL",

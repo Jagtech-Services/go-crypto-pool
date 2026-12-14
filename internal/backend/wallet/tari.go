@@ -88,7 +88,8 @@ func (a tariWalletRPCAdapter) GetTransactionInfo(ctx context.Context, transactio
 // fund-moving RPCs) — same base-node/wallet trust-boundary split this
 // package's doc comment (wallet.go) already draws for Monero.
 type TariWalletGRPC struct {
-	rpc tariWalletRPC
+	rpc      tariWalletRPC
+	closeRPC func() error
 	// Keep coinbase verification independent of the transfer and balance API.
 	getTransactionsInBlock func(context.Context, uint64) ([]*tari_generated.TransactionInfo, error)
 	// feePerGram is the default fee_per_gram used for a Transfer
@@ -192,15 +193,24 @@ func NewTariWalletGRPC(address string, opts ...TariOption) (*TariWalletGRPC, err
 	}
 	return &TariWalletGRPC{
 		rpc:                    tariWalletRPCAdapter{client: client},
+		closeRPC:               client.Close,
 		getTransactionsInBlock: client.GetTransactionsInBlock,
 		feePerGram:             o.feePerGram,
 		readTimeout:            o.readTimeout,
 	}, nil
 }
 
+// Close releases the connection owned by NewTariWalletGRPC.
+func (w *TariWalletGRPC) Close() error {
+	if w.closeRPC == nil {
+		return nil
+	}
+	return w.closeRPC()
+}
+
 // newTariWalletGRPCWithRPC is the test seam: constructs a
 // TariWalletGRPC against an injected fake tariWalletRPC instead of
-// the real process-wide walletGRPC singleton.
+// opening a wallet connection.
 func newTariWalletGRPCWithRPC(rpc tariWalletRPC, feePerGram uint64) *TariWalletGRPC {
 	if feePerGram == 0 {
 		feePerGram = defaultFeePerGram
