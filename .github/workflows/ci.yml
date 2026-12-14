@@ -59,3 +59,31 @@ jobs:
             echo "Test summary: FAIL (passed: ${pass_count}, failed: ${fail_count})"
             exit 1
           fi
+
+  postgres:
+    name: PostgreSQL 16 integration (race)
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pool_test
+          POSTGRES_PASSWORD: local_test
+          POSTGRES_DB: pool_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U pool_test -d pool_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # Both packages reset the same scratch schema. Run them serially.
+      - name: Test database and backend commands
+        env:
+          GCPOOL_TEST_DSN: postgres://pool_test:local_test@127.0.0.1:${{ job.services.db.ports['5432'] }}/pool_test?sslmode=disable
+        run: go test -race -count=1 -p 1 -v ./internal/backend/db ./cmd/backend
