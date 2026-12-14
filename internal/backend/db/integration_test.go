@@ -60,6 +60,7 @@ func resetSchema(t *testing.T, pool *pgxpool.Pool) {
 		"DROP TABLE IF EXISTS block_payouts CASCADE",
 		"DROP TABLE IF EXISTS balance CASCADE",
 		"DROP TABLE IF EXISTS miner_identifiers CASCADE",
+		"DROP TABLE IF EXISTS rxm_tari_finds CASCADE",
 		"DROP TABLE IF EXISTS blocks CASCADE",
 		"DROP TABLE IF EXISTS shares CASCADE",
 	} {

@@ -41,6 +41,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,6 +81,9 @@ type ShareBlockRepository interface {
 // %w) before it reaches handleShare below.
 var ErrAddressBanned = errors.New("api: payment address is banned")
 
+// ErrConflictingFinder reports a second attribution for one block.
+var ErrConflictingFinder = errors.New("api: conflicting block attribution")
+
 // ShareRecord/BlockRecord mirror db.Share/db.Block field-for-field. They
 // exist so this package does not need to import internal/backend/db
 // directly for its interface definition (keeping the dependency
@@ -88,6 +92,7 @@ var ErrAddressBanned = errors.New("api: payment address is banned")
 // in via a small adapter (see NewRepositoryAdapter) since db.Share/
 // db.Block already have the identical shape.
 type ShareRecord struct {
+	TariBlockHash  string
 	Algo           string
 	Network        string
 	PoolType       string
@@ -441,6 +446,11 @@ func (h *Handler) handleShare(w http.ResponseWriter, r *http.Request) {
 	err = h.repo.InsertShare(r.Context(), record, HeightPartitionBucketSize)
 	h.m.ShareInsertDuration.Observe(time.Since(start).Seconds())
 	if err != nil {
+		if errors.Is(err, ErrConflictingFinder) {
+			h.m.SharesTotal.WithLabelValues(algo, network, poolType, metrics.ResultRejected).Inc()
+			writeErr(w, http.StatusConflict, "conflicting Tari finder")
+			return
+		}
 		if errors.Is(err, ErrAddressBanned) {
 			// A banned address is a rejection, not a server error --
 			// same bucket as the validateShare/checkNetwork
@@ -518,6 +528,11 @@ func (h *Handler) handleBlock(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	err = h.repo.InsertBlock(r.Context(), record)
 	h.m.BlockInsertDuration.Observe(time.Since(start).Seconds())
+	if errors.Is(err, ErrConflictingFinder) {
+		h.m.BlocksTotal.WithLabelValues(algo, network, metrics.ResultRejected).Inc()
+		writeErr(w, http.StatusConflict, "conflicting block attribution")
+		return
+	}
 	if err != nil {
 		h.m.BlocksTotal.WithLabelValues(algo, network, metrics.ResultError).Inc()
 		writeErr(w, http.StatusInternalServerError, "insert failed")
@@ -570,11 +585,6 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	_, _ = w.Write([]byte(msg))
 }
 
-// validateShare checks the fields that genuinely matter for a share to
-// be actionable: an explicit (non-unspecified) algo, a non-empty
-// payment address, and a non-negative block height. Deliberately not
-// exhaustive — this is not a full schema validator, just enough to
-// reject obviously-broken submissions before they hit the DB.
 // maxMinerStringLen caps every miner-supplied, address/worker-name-
 // shaped string field validateShare/validateBlock accept before it is
 // persisted to a `TEXT` column with no length constraint of its own
@@ -620,7 +630,7 @@ func validateShare(s *poolpb.Share) error {
 	if s.GetPoolType() == poolpb.PoolType_POOL_TYPE_UNSPECIFIED {
 		return errors.New("share: pool_type is required")
 	}
-	if s.GetPaymentAddress() == "" {
+	if strings.TrimSpace(s.GetPaymentAddress()) == "" {
 		return errors.New("share: payment_address is required")
 	}
 	if len(s.GetPaymentAddress()) > maxMinerStringLen {
@@ -631,6 +641,14 @@ func validateShare(s *poolpb.Share) error {
 	}
 	if len(s.GetIdentifier()) > maxMinerStringLen {
 		return fmt.Errorf("share: identifier exceeds %d bytes", maxMinerStringLen)
+	}
+	if hash := s.GetTariBlockHash(); hash != "" {
+		if s.GetAlgo() != poolpb.Algo_ALGO_RXM || !s.GetFoundBlock() || !poolpb.ValidTariBlockHash(hash) {
+			return errors.New("share: tari_block_hash requires an RXM finder and a 32-byte hex hash")
+		}
+		if s.GetBlockHeight() <= 0 {
+			return errors.New("share: a Tari finder requires a positive RXM block_height")
+		}
 	}
 	if s.GetBlockHeight() < 0 {
 		return errors.New("share: block_height must be non-negative")
@@ -665,6 +683,14 @@ func validateBlock(b *poolpb.Block) error {
 	}
 	if b.GetHash() == "" {
 		return errEmptyBlockHash
+	}
+	if b.GetAlgo() == poolpb.Algo_ALGO_RXM && b.GetMergeMineChain() == "TARI" {
+		if !poolpb.ValidTariBlockHash(b.GetHash()) {
+			return errors.New("block: the Tari leg requires a 32-byte hex block hash")
+		}
+		if b.GetHeight() <= 0 {
+			return errors.New("block: the Tari leg requires a positive RXM height")
+		}
 	}
 	if len(b.GetHash()) > maxMinerStringLen {
 		return fmt.Errorf("block: hash exceeds %d bytes", maxMinerStringLen)
@@ -743,6 +769,7 @@ func shareToRecord(s *poolpb.Share) ShareRecord {
 		paymentID = s.PaymentId
 	}
 	return ShareRecord{
+		TariBlockHash:  strings.ToLower(s.GetTariBlockHash()),
 		Algo:           algoString(s.GetAlgo()),
 		Network:        networkString(s.GetNetwork()),
 		PoolType:       poolTypeString(s.GetPoolType()),

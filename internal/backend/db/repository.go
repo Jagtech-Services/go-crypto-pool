@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,7 @@ import (
 // accounting-relevant fields; raw_proof is not persisted (the backend
 // does not decode/validate it, per AGENTS.md's trust-boundary design).
 type Share struct {
+	TariBlockHash  string
 	Algo           string
 	Network        string
 	PoolType       string
@@ -139,18 +141,42 @@ func (r *Repository) InsertShare(ctx context.Context, s Share, bucketSize int64)
 	}
 	defer tx.Rollback(ctx)
 
+	hash := strings.ToLower(s.TariBlockHash)
+	if hash != "" {
+		first, err := claimTariFind(ctx, tx, s.Network, hash, s.PoolType, s.PoolID, s.BlockHeight, true)
+		if err != nil {
+			return err
+		}
+		if !first {
+			// A replay of the same finder is acknowledged without adding work.
+			// A different payee or weight is a conflict, never a replacement.
+			const same = `SELECT EXISTS (SELECT 1 FROM shares
+				WHERE algo=$1 AND pool_type=$2 AND block_height=$3 AND network=$4 AND pool_id=$5
+				  AND tari_block_hash=$6 AND payment_address=$7
+				  AND payment_id IS NOT DISTINCT FROM $8 AND shares=$9 AND block_diff=$10)`
+			var recorded bool
+			if err := tx.QueryRow(ctx, same, s.Algo, s.PoolType, s.BlockHeight, s.Network, s.PoolID, hash,
+				s.PaymentAddress, s.PaymentID, s.Shares, s.BlockDiff).Scan(&recorded); err != nil {
+				return fmt.Errorf("db: checking repeated Tari finder: %w", err)
+			}
+			if !recorded {
+				return ErrConflictingFinder
+			}
+			return nil
+		}
+	}
 	const stmt = `
 		INSERT INTO shares (
 			algo, network, pool_type, pool_id, block_height, shares,
 			payment_address, payment_id, found_block, block_diff,
-			share_timestamp, identifier, trusted_share
+			share_timestamp, identifier, trusted_share, tari_block_hash
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULLIF($14, '')
 		)`
 	if _, err := tx.Exec(ctx, stmt,
 		s.Algo, s.Network, s.PoolType, s.PoolID, s.BlockHeight, s.Shares,
 		s.PaymentAddress, s.PaymentID, s.FoundBlock, s.BlockDiff,
-		s.Timestamp, s.Identifier, s.TrustedShare,
+		s.Timestamp, s.Identifier, s.TrustedShare, hash,
 	); err != nil {
 		return fmt.Errorf("db: inserting share: %w", err)
 	}
@@ -212,6 +238,28 @@ func upsertMinerIdentifierTx(ctx context.Context, exec minerIdentifierExecer, al
 	return nil
 }
 
+// ErrConflictingFinder means two reports disagree about the same find.
+var ErrConflictingFinder = errors.New("db: conflicting block attribution")
+
+// Serialize both reports on the same durable key in the transaction that
+// stores the report. False means conflicting attribution or a finder retry.
+// A retry is safe only if the original share is still present and identical.
+func claimTariFind(ctx context.Context, tx pgx.Tx, network, hash, poolType string, poolID int32, height int64, finder bool) (bool, error) {
+	const stmt = `
+		INSERT INTO rxm_tari_finds AS f (network, hash, pool_type, pool_id, block_height, finder_seen)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (network, hash) DO UPDATE
+		   SET finder_seen = f.finder_seen OR EXCLUDED.finder_seen
+		 WHERE f.pool_type = EXCLUDED.pool_type AND f.pool_id = EXCLUDED.pool_id
+		   AND f.block_height = EXCLUDED.block_height
+		   AND NOT (f.finder_seen AND EXCLUDED.finder_seen)`
+	tag, err := tx.Exec(ctx, stmt, network, hash, poolType, poolID, height, finder)
+	if err != nil {
+		return false, fmt.Errorf("db: claiming Tari find: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // InsertBlock inserts one row into the plain, unpartitioned blocks table.
 // No partition management is needed here — blocks are permanent and
 // never cleaned up.
@@ -223,19 +271,61 @@ func (r *Repository) InsertBlock(ctx context.Context, b Block) error {
 		return err
 	}
 
+	if b.Algo != "RXM" || b.MergeMineChain == nil || *b.MergeMineChain != "TARI" {
+		return insertBlock(ctx, r.pool, b)
+	}
+	b.Hash = strings.ToLower(b.Hash)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db: beginning Tari block insert: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	ok, err := claimTariFind(ctx, tx, b.Network, b.Hash, b.PoolType, b.PoolID, b.Height, false)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrConflictingFinder
+	}
+	if err := insertBlock(ctx, tx, b); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+type blockWriter interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func insertBlock(ctx context.Context, q blockWriter, b Block) error {
 	const stmt = `
 		INSERT INTO blocks (
 			algo, network, pool_type, hash, height, difficulty, shares,
 			block_timestamp, unlocked, valid, value, pool_id, merge_mine_chain
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
-		)`
-	_, err := r.pool.Exec(ctx, stmt,
+		) ON CONFLICT DO NOTHING`
+	tag, err := q.Exec(ctx, stmt,
 		b.Algo, b.Network, b.PoolType, b.Hash, b.Height, b.Difficulty, b.Shares,
 		b.Timestamp, b.Unlocked, b.Valid, b.Value, b.PoolID, b.MergeMineChain,
 	)
 	if err != nil {
 		return fmt.Errorf("db: inserting block: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// Retransmission never changes the original attribution or status.
+		const same = `SELECT EXISTS (SELECT 1 FROM blocks
+			WHERE algo=$1 AND network=$2 AND lower(hash)=lower($3)
+			  AND pool_id=$4 AND pool_type=$5 AND height=$6
+			  AND merge_mine_chain IS NOT DISTINCT FROM $7)`
+		var recorded bool
+		if err := q.QueryRow(ctx, same, b.Algo, b.Network, b.Hash, b.PoolID, b.PoolType, b.Height, b.MergeMineChain).Scan(&recorded); err != nil {
+			return fmt.Errorf("db: checking repeated block: %w", err)
+		}
+		if !recorded {
+			return ErrConflictingFinder
+		}
 	}
 	return nil
 }
@@ -249,14 +339,18 @@ func (r *Repository) InsertBlock(ctx context.Context, b Block) error {
 // unlocker also uses this row to trigger a payout.Calculator run
 // once a block resolves to matured (see unlocker.PayoutTrigger).
 type PendingBlock struct {
-	ID         int64
-	Algo       string
-	Network    string
-	PoolType   string
-	Hash       string
-	Height     int64
-	Difficulty int64
-	Value      *int64
+	PoolID int32
+	// A committed credit can outlive a failed status write. Retrying
+	// that write must not require the wallet or retained shares again.
+	PayoutFinal bool
+	ID          int64
+	Algo        string
+	Network     string
+	PoolType    string
+	Hash        string
+	Height      int64
+	Difficulty  int64
+	Value       *int64
 
 	// InsertedAt is this row's `blocks.inserted_at` (server-side
 	// receipt time, NOT the leaf-supplied block_timestamp -- see that
@@ -288,8 +382,11 @@ func (r *Repository) PendingBlocks(ctx context.Context, algo, network string) ([
 	}
 
 	const stmt = `
-		SELECT id, algo, network, pool_type, hash, height, difficulty, value, inserted_at, merge_mine_chain
-		FROM blocks
+		SELECT id, algo, network, pool_type, hash, height, difficulty, value, inserted_at, merge_mine_chain, pool_id,
+			EXISTS (SELECT 1 FROM block_payouts p
+			        WHERE p.block_id = b.id AND p.status IN ('APPLIED', 'REVERSED')
+			          AND (p.algo, p.network, p.pool_type, p.height) = (b.algo, b.network, b.pool_type, b.height))
+		FROM blocks b
 		WHERE algo = $1 AND network = $2 AND valid = TRUE AND unlocked = FALSE
 		ORDER BY id ASC`
 	rows, err := r.pool.Query(ctx, stmt, algo, network)
@@ -301,8 +398,11 @@ func (r *Repository) PendingBlocks(ctx context.Context, algo, network string) ([
 	var out []PendingBlock
 	for rows.Next() {
 		var pb PendingBlock
-		if err := rows.Scan(&pb.ID, &pb.Algo, &pb.Network, &pb.PoolType, &pb.Hash, &pb.Height, &pb.Difficulty, &pb.Value, &pb.InsertedAt, &pb.MergeMineChain); err != nil {
+		if err := rows.Scan(&pb.ID, &pb.Algo, &pb.Network, &pb.PoolType, &pb.Hash, &pb.Height, &pb.Difficulty, &pb.Value, &pb.InsertedAt, &pb.MergeMineChain, &pb.PoolID, &pb.PayoutFinal); err != nil {
 			return nil, fmt.Errorf("db: scanning pending block row: %w", err)
+		}
+		if pb.Algo == "RXM" && pb.MergeMineChain != nil && *pb.MergeMineChain == "TARI" {
+			pb.Hash = strings.ToLower(pb.Hash)
 		}
 		out = append(out, pb)
 	}
@@ -312,15 +412,28 @@ func (r *Repository) PendingBlocks(ctx context.Context, algo, network string) ([
 	return out, nil
 }
 
-// SetBlockStatus updates one blocks row's valid/unlocked columns by
-// id — the unlocker's own write path once ChainVerifier.Verify has
-// resolved a pending block's real chain status (matured -> valid,
-// unlocked; orphaned -> !valid, unlocked; the third, "still
-// confirming" outcome does not call this at all and simply leaves the
-// row pending for the next poll). Returns an error (rather than
-// silently no-op'ing) if id does not match any row, since that
-// indicates the unlocker and the blocks table have drifted out of
-// sync with each other.
+// ResolvePendingBlock prevents a stale poll from overwriting a concurrent
+// manual invalidation. Operator commands use SetBlockStatus explicitly.
+func (r *Repository) ResolvePendingBlock(ctx context.Context, id int64, valid bool) error {
+	const stmt = `UPDATE blocks SET valid = $2, unlocked = TRUE
+        WHERE id = $1 AND valid AND NOT unlocked`
+	tag, err := r.pool.Exec(ctx, stmt, id, valid)
+	if err != nil {
+		return fmt.Errorf("db: resolving pending block %d: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		b, err := r.GetBlockByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !b.Unlocked || b.Valid != valid {
+			return fmt.Errorf("db: block %d changed while pending", id)
+		}
+	}
+	return nil
+}
+
+// SetBlockStatus explicitly changes a block's status for operator commands.
 func (r *Repository) SetBlockStatus(ctx context.Context, id int64, valid, unlocked bool) error {
 	const stmt = `UPDATE blocks SET valid = $2, unlocked = $3 WHERE id = $1`
 	tag, err := r.pool.Exec(ctx, stmt, id, valid, unlocked)
@@ -363,6 +476,9 @@ func (r *Repository) GetBlockByID(ctx context.Context, id int64) (Block, error) 
 // the same dependency-direction reason unlocker.Block/db.PendingBlock
 // are kept separate, see unlocker.Repository's doc comment).
 type PayoutShare struct {
+	PoolID         int32
+	TariBlockHash  string
+	FoundBlock     bool
 	Shares         int64
 	PaymentAddress string
 	PaymentID      *string
@@ -382,10 +498,10 @@ func (r *Repository) SharesAtHeight(ctx context.Context, algo, network, poolType
 	}
 
 	const stmt = `
-		SELECT shares, payment_address, payment_id
+		SELECT shares, payment_address, payment_id, found_block, pool_id, COALESCE(tari_block_hash, '')
 		FROM shares
 		WHERE algo = $1 AND network = $2 AND pool_type = $3 AND block_height = $4
-		ORDER BY share_timestamp DESC`
+		ORDER BY share_timestamp DESC, id DESC`
 	rows, err := r.pool.Query(ctx, stmt, algo, network, poolType, height)
 	if err != nil {
 		return nil, fmt.Errorf("db: querying shares at height %d: %w", height, err)
@@ -395,7 +511,7 @@ func (r *Repository) SharesAtHeight(ctx context.Context, algo, network, poolType
 	var out []PayoutShare
 	for rows.Next() {
 		var s PayoutShare
-		if err := rows.Scan(&s.Shares, &s.PaymentAddress, &s.PaymentID); err != nil {
+		if err := rows.Scan(&s.Shares, &s.PaymentAddress, &s.PaymentID, &s.FoundBlock, &s.PoolID, &s.TariBlockHash); err != nil {
 			return nil, fmt.Errorf("db: scanning share row: %w", err)
 		}
 		out = append(out, s)
@@ -404,6 +520,26 @@ func (r *Repository) SharesAtHeight(ctx context.Context, algo, network, poolType
 		return nil, fmt.Errorf("db: iterating share rows: %w", err)
 	}
 	return out, nil
+}
+
+// PreviousPPLNSHeight skips empty history after a gap. A newly started
+// pool may have millions of prior chain heights without a single share.
+// Return zero when the remaining payout window contains no work.
+func (r *Repository) PreviousPPLNSHeight(ctx context.Context, algo, network string, before int64) (int64, error) {
+	if err := ValidateAlgo(algo); err != nil {
+		return 0, err
+	}
+	if err := ValidateNetwork(network); err != nil {
+		return 0, err
+	}
+	const stmt = `SELECT COALESCE(MAX(block_height),0) FROM shares
+        WHERE algo = $1 AND network = $2 AND pool_type = 'PPLNS'
+          AND block_height > 0 AND block_height < $3`
+	var height int64
+	if err := r.pool.QueryRow(ctx, stmt, algo, network, before).Scan(&height); err != nil {
+		return 0, fmt.Errorf("db: selecting previous PPLNS height below %d: %w", before, err)
+	}
+	return height, nil
 }
 
 // SoloShare returns the latest SOLO finder for this algorithm, network
