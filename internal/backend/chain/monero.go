@@ -4,6 +4,7 @@ package chain
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -80,7 +81,8 @@ type moneroBlockHeaderByHeightResult struct {
 		OrphanStatus bool   `json:"orphan_status"`
 		Reward       uint64 `json:"reward"`
 	} `json:"block_header"`
-	Status string `json:"status"`
+	Status    string `json:"status"`
+	Untrusted bool   `json:"untrusted"`
 }
 
 // call performs one real JSON-RPC 2.0 request against
@@ -107,6 +109,9 @@ func (v *MoneroVerifier) call(ctx context.Context, method string, params any, ou
 		return fmt.Errorf("chain: monero: %s request failed: %w", method, err)
 	}
 	defer httpResp.Body.Close()
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return fmt.Errorf("chain: monero: %s returned HTTP %d", method, httpResp.StatusCode)
+	}
 
 	body, err := io.ReadAll(httpResp.Body)
 	if err != nil {
@@ -147,15 +152,26 @@ func (v *MoneroVerifier) Verify(ctx context.Context, hashHex string, height int6
 	err := v.call(ctx, "get_block_header_by_height", map[string]any{"height": height}, &result)
 	if err != nil {
 		if isMoneroHeightNotReached(err) {
-			return VerifyResult{Found: false}, nil
+			return VerifyResult{NodeBehind: true}, nil
 		}
 		return VerifyResult{}, fmt.Errorf("chain: monero: get_block_header_by_height(height=%d): %w", height, err)
+	}
+	if result.Untrusted {
+		return VerifyResult{}, fmt.Errorf("chain: monero: untrusted block header at height %d", height)
 	}
 	if result.Status != "OK" {
 		return VerifyResult{}, fmt.Errorf("chain: monero: get_block_header_by_height(height=%d) returned non-OK status %q", height, result.Status)
 	}
 
+	// A successful RPC needs evidence about this exact height before
+	// a hash mismatch can resolve a pending block as an orphan.
 	canonicalHash := result.BlockHeader.Hash
+	if len(canonicalHash) != 64 || result.BlockHeader.Height != uint64(height) || result.BlockHeader.OrphanStatus {
+		return VerifyResult{}, fmt.Errorf("chain: monero: no canonical block header for requested height %d", height)
+	}
+	if _, err := hex.DecodeString(canonicalHash); err != nil {
+		return VerifyResult{}, fmt.Errorf("chain: monero: invalid canonical hash at height %d: %w", height, err)
+	}
 	orphaned := !strings.EqualFold(canonicalHash, hashHex)
 
 	return VerifyResult{
@@ -174,10 +190,8 @@ func (v *MoneroVerifier) Verify(ctx context.Context, hashHex string, height int6
 // include "... greater than current top block height: N" and "...
 // bigger than the current top block height" — so this checks the
 // stable error CODE first and only falls back to a message substring
-// match as a secondary signal) — the Monero-side equivalent of Tari's
-// codes.NotFound (see tari.go's isTariNotFound): a height the chain
-// simply hasn't reached yet is expected steady state for a
-// just-submitted block, not an operational failure.
+// match as a secondary signal). A daemon below the requested height
+// cannot establish that a submitted block is missing.
 func isMoneroHeightNotReached(err error) bool {
 	var rpcErr *moneroVerifierRPCError
 	if e, ok := err.(*moneroVerifierRPCError); ok {

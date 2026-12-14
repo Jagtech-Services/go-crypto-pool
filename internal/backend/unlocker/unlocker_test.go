@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/chain"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/metrics"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // fakeRepo is an in-memory Repository test double.
@@ -425,51 +427,65 @@ func TestRunOnce_PayoutTriggerReceivesFreshRewardNotStaleValue(t *testing.T) {
 	}
 }
 
-// TestRunOnce_StuckTimeout_VerifyErrorOlderThanTimeoutAutoDisables is
-// the primary test for the new StuckTimeout feature: a block whose
-// Verify call keeps erroring, sitting well past Config.StuckTimeout,
-// must be auto-marked invalid+unlocked (outcomeStuckDisabled) exactly
-// once rather than left pending forever.
-func TestRunOnce_StuckTimeout_VerifyErrorOlderThanTimeoutAutoDisables(t *testing.T) {
-	repo := &fakeRepo{pending: map[string][]Block{
-		"RXM": {{ID: 20, Algo: "RXM", Hash: "broken", Height: 100, InsertedAt: time.Now().Add(-time.Hour)}},
-	}}
-	verifier := &fakeVerifier{errs: map[string]error{"broken": errors.New("rpc down")}}
-	u := New(repo, Config{
-		Coins:        map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
-		StuckTimeout: 30 * time.Minute,
-	})
-
-	result := u.RunOnce(context.Background())
-	if result.StuckDisabled != 1 || result.Errors != 0 || result.Pending != 0 {
-		t.Fatalf("RunOnce: got %+v, want 1 stuck-disabled / 0 errors / 0 pending", result)
-	}
-	if len(repo.statusCalls) != 1 || repo.statusCalls[0] != (statusCall{id: 20, valid: false, unlocked: true}) {
-		t.Fatalf("RunOnce: got statusCalls=%+v, want a single {id:20 valid:false unlocked:true} call", repo.statusCalls)
-	}
-}
-
-// TestRunOnce_StuckTimeout_RecentErrorStaysPending confirms the
-// timeout genuinely gates on elapsed time, not merely "any error while
-// StuckTimeout is configured": the same erroring block, but with a
-// fresh InsertedAt well within StuckTimeout, must still be plain
-// outcomePending with no SetBlockStatus call at all.
-func TestRunOnce_StuckTimeout_RecentErrorStaysPending(t *testing.T) {
-	repo := &fakeRepo{pending: map[string][]Block{
-		"RXM": {{ID: 21, Algo: "RXM", Hash: "broken", Height: 100, InsertedAt: time.Now().Add(-time.Minute)}},
-	}}
-	verifier := &fakeVerifier{errs: map[string]error{"broken": errors.New("rpc down")}}
-	u := New(repo, Config{
-		Coins:        map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
-		StuckTimeout: 30 * time.Minute,
-	})
-
-	result := u.RunOnce(context.Background())
-	if result.StuckDisabled != 0 || result.Errors != 1 || result.Pending != 0 {
-		t.Fatalf("RunOnce: got %+v, want 0 stuck-disabled / 1 error (still within StuckTimeout)", result)
-	}
-	if len(repo.statusCalls) != 0 {
-		t.Fatalf("RunOnce: got statusCalls=%+v, want none -- StuckTimeout not yet elapsed", repo.statusCalls)
+func TestRunOnce_StuckTimeout_RetriesUntilMature(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result chain.VerifyResult
+		err    error
+		want   PassResult
+	}{
+		{"verifier offline", chain.VerifyResult{}, errors.New("rpc down"), PassResult{Checked: 1, Errors: 1}},
+		{"node behind", chain.VerifyResult{NodeBehind: true}, nil, PassResult{Checked: 1, Pending: 1}},
+		{"still confirming", chain.VerifyResult{Found: true, Confirmations: 59}, nil, PassResult{Checked: 1, Pending: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := Block{ID: 20, Algo: "RXM", Network: "TESTNET", Hash: "delayed", Height: 100, InsertedAt: time.Now().Add(-2 * time.Hour)}
+			repo := &fakeRepo{pending: map[string][]Block{"RXM": {block}}}
+			verifier := &fakeVerifier{results: map[string]chain.VerifyResult{block.Hash: tc.result}}
+			if tc.err != nil {
+				verifier.errs = map[string]error{block.Hash: tc.err}
+			}
+			trigger := &fakePayoutTrigger{}
+			m := metrics.New("test")
+			pending := m.UnlockerPendingBlocks.WithLabelValues(block.Algo, block.Network)
+			u := New(repo, Config{
+				Metrics:       m,
+				Coins:         map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
+				StuckTimeout:  30 * time.Minute,
+				PayoutTrigger: trigger,
+			})
+			for range 2 {
+				if got := u.RunOnce(t.Context()); got != tc.want {
+					t.Fatalf("waiting pass = %+v, want %+v", got, tc.want)
+				}
+				if len(repo.statusCalls) != 0 || len(trigger.calls) != 0 {
+					t.Fatalf("premature status change or payout: status=%v payouts=%v", repo.statusCalls, trigger.calls)
+				}
+			}
+			if got := testutil.ToFloat64(pending); got != 1 {
+				t.Fatalf("pending gauge before recovery = %v, want 1", got)
+			}
+			if got := testutil.ToFloat64(m.UnlockerBlocksTotal.WithLabelValues(block.Algo, metrics.UnlockerOutcomeStuckDisabled)); got != 0 {
+				t.Fatalf("stuck_disabled counter = %v, want 0", got)
+			}
+			if got := testutil.ToFloat64(m.UnlockerBlocksTotal.WithLabelValues(block.Algo, metrics.UnlockerOutcomeError)); got != float64(2*tc.want.Errors) {
+				t.Fatalf("error counter for two passes = %v, want %d", got, 2*tc.want.Errors)
+			}
+			verifier.errs = nil
+			verifier.results[block.Hash] = chain.VerifyResult{Found: true, Confirmations: 60, Reward: 42}
+			if got := u.RunOnce(t.Context()); got != (PassResult{Checked: 1, Matured: 1}) {
+				t.Fatalf("recovery pass = %+v, want one mature block", got)
+			}
+			if got := testutil.ToFloat64(pending); got != 0 {
+				t.Fatalf("pending gauge after recovery = %v, want 0", got)
+			}
+			if len(trigger.calls) != 1 || trigger.calls[0].ID != block.ID {
+				t.Fatalf("expected one payout for the recovered block, got %v", trigger.calls)
+			}
+			if len(repo.statusCalls) != 1 || repo.statusCalls[0] != (statusCall{id: block.ID, valid: true, unlocked: true}) {
+				t.Fatalf("expected one valid unlock on recovery, got %v", repo.statusCalls)
+			}
+		})
 	}
 }
 
@@ -510,80 +526,52 @@ func TestRunOnce_StuckTimeout_PayoutRetryNeverAutoDisabled(t *testing.T) {
 	}
 }
 
-// TestRunOnce_StuckTimeout_ZeroDisablesFeature confirms the documented
-// escape hatch: Config.StuckTimeout == 0 (the default) means a
-// chain-unresolved block retries forever with no auto-disable, no
-// matter how old it is -- restoring the exact pre-feature behavior.
-func TestRunOnce_StuckTimeout_ZeroDisablesFeature(t *testing.T) {
-	repo := &fakeRepo{pending: map[string][]Block{
-		"RXM": {{ID: 23, Algo: "RXM", Hash: "broken", Height: 100, InsertedAt: time.Now().Add(-365 * 24 * time.Hour)}},
-	}}
-	verifier := &fakeVerifier{errs: map[string]error{"broken": errors.New("rpc down")}}
-	u := New(repo, Config{
-		Coins: map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
-		// StuckTimeout deliberately left at its zero value.
-	})
-
-	result := u.RunOnce(context.Background())
-	if result.StuckDisabled != 0 || result.Errors != 1 {
-		t.Fatalf("RunOnce: got %+v, want 0 stuck-disabled / 1 error -- StuckTimeout==0 must never auto-disable", result)
-	}
-	if len(repo.statusCalls) != 0 {
-		t.Fatalf("RunOnce: got statusCalls=%+v, want none when StuckTimeout is disabled", repo.statusCalls)
-	}
-}
-
-// TestRunOnce_StuckTimeout_NotFoundOlderThanTimeoutAutoDisables and
-// TestRunOnce_StuckTimeout_BelowMaturityOlderThanTimeoutAutoDisables
-// cover the other two chain-unresolved branches (not the Verify-error
-// branch already covered above), confirming the override fires
-// identically from all three, not just the error path.
-func TestRunOnce_StuckTimeout_NotFoundOlderThanTimeoutAutoDisables(t *testing.T) {
-	repo := &fakeRepo{pending: map[string][]Block{
-		"RXM": {{ID: 24, Algo: "RXM", Hash: "notseen", Height: 999, InsertedAt: time.Now().Add(-time.Hour)}},
-	}}
-	verifier := &fakeVerifier{results: map[string]chain.VerifyResult{}} // Found=false
-	u := New(repo, Config{
-		Coins:        map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
-		StuckTimeout: 30 * time.Minute,
-	})
-
-	result := u.RunOnce(context.Background())
-	if result.StuckDisabled != 1 || result.Pending != 0 {
-		t.Fatalf("RunOnce: got %+v, want 1 stuck-disabled / 0 pending", result)
-	}
-	if len(repo.statusCalls) != 1 || repo.statusCalls[0] != (statusCall{id: 24, valid: false, unlocked: true}) {
-		t.Fatalf("RunOnce: got statusCalls=%+v, want a single {id:24 valid:false unlocked:true} call", repo.statusCalls)
-	}
-}
-
-func TestRunOnce_StuckTimeout_BelowMaturityOlderThanTimeoutAutoDisables(t *testing.T) {
-	repo := &fakeRepo{pending: map[string][]Block{
-		"RXM": {{ID: 25, Algo: "RXM", Hash: "confirming", Height: 100, InsertedAt: time.Now().Add(-time.Hour)}},
-	}}
-	verifier := &fakeVerifier{results: map[string]chain.VerifyResult{
-		"confirming": {Found: true, Confirmations: 5},
-	}}
-	u := New(repo, Config{
-		Coins:        map[string]CoinConfig{"RXM": {Verifier: verifier, MaturityDepth: 60}},
-		StuckTimeout: 30 * time.Minute,
-	})
-
-	result := u.RunOnce(context.Background())
-	if result.StuckDisabled != 1 || result.Pending != 0 {
-		t.Fatalf("RunOnce: got %+v, want 1 stuck-disabled / 0 pending", result)
-	}
-	if len(repo.statusCalls) != 1 || repo.statusCalls[0] != (statusCall{id: 25, valid: false, unlocked: true}) {
-		t.Fatalf("RunOnce: got statusCalls=%+v, want a single {id:25 valid:false unlocked:true} call", repo.statusCalls)
+func TestRunOnce_StuckTimeout_NotFound(t *testing.T) {
+	const timeout = 30 * time.Minute
+	now := time.Now()
+	wait := PassResult{Checked: 1, Pending: 1}
+	for _, tc := range []struct {
+		name     string
+		inserted time.Time
+		timeout  time.Duration
+		writeErr error
+		want     PassResult
+	}{
+		{"unknown receipt time", time.Time{}, timeout, nil, wait},
+		{"recent", now.Add(-time.Minute), timeout, nil, wait},
+		{"timeout disabled", now.Add(-time.Hour), 0, nil, wait},
+		{"expired", now.Add(-timeout), timeout, nil, PassResult{Checked: 1, StuckDisabled: 1}},
+		{"status write failed", now.Add(-time.Hour), timeout, errors.New("database unavailable"), PassResult{Checked: 1, Errors: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &fakeRepo{pending: map[string][]Block{
+				"RXM": {{ID: 24, Algo: "RXM", Hash: "missing", Height: 999, InsertedAt: tc.inserted}},
+			}}
+			if tc.writeErr != nil {
+				repo.statusErrFor = map[int64]error{24: tc.writeErr}
+			}
+			trigger := &fakePayoutTrigger{}
+			u := New(repo, Config{
+				Coins:         map[string]CoinConfig{"RXM": {Verifier: &fakeVerifier{}, MaturityDepth: 60}},
+				StuckTimeout:  tc.timeout,
+				PayoutTrigger: trigger,
+			})
+			if got := u.RunOnce(t.Context()); got != tc.want {
+				t.Fatalf("missing block = %+v, want %+v", got, tc.want)
+			}
+			if len(trigger.calls) != 0 {
+				t.Fatal("missing block triggered a payout")
+			}
+			if len(repo.statusCalls) != tc.want.StuckDisabled {
+				t.Fatalf("unexpected status writes: %v", repo.statusCalls)
+			}
+			if tc.want.StuckDisabled == 1 && repo.statusCalls[0] != (statusCall{id: 24, valid: false, unlocked: true}) {
+				t.Fatalf("expired block status = %+v, want invalid and unlocked", repo.statusCalls[0])
+			}
+		})
 	}
 }
 
-// TestRunOnce_StuckTimeout_OrphanedBlockUnaffected confirms the
-// override never reaches the genuine orphan branch: an orphaned block
-// old enough to trip StuckTimeout must still be reported as
-// outcomeOrphaned (never outcomeStuckDisabled), preserving the "real
-// chain-confirmed orphan" vs "timeout give-up" distinction the whole
-// feature exists to preserve.
 func TestRunOnce_StuckTimeout_OrphanedBlockUnaffected(t *testing.T) {
 	repo := &fakeRepo{pending: map[string][]Block{
 		"RXT": {{ID: 26, Algo: "RXT", Hash: "aabbcc", Height: 50, InsertedAt: time.Now().Add(-time.Hour)}},
@@ -591,13 +579,18 @@ func TestRunOnce_StuckTimeout_OrphanedBlockUnaffected(t *testing.T) {
 	verifier := &fakeVerifier{results: map[string]chain.VerifyResult{
 		"aabbcc": {Found: true, Orphaned: true},
 	}}
+	trigger := &fakePayoutTrigger{}
 	u := New(repo, Config{
-		Coins:        map[string]CoinConfig{"RXT": {Verifier: verifier, MaturityDepth: 6}},
-		StuckTimeout: 30 * time.Minute,
+		Coins:         map[string]CoinConfig{"RXT": {Verifier: verifier, MaturityDepth: 6}},
+		StuckTimeout:  30 * time.Minute,
+		PayoutTrigger: trigger,
 	})
 
-	result := u.RunOnce(context.Background())
-	if result.Orphaned != 1 || result.StuckDisabled != 0 {
+	result := u.RunOnce(t.Context())
+	if len(trigger.calls) != 0 {
+		t.Fatal("orphaned block triggered a payout")
+	}
+	if result != (PassResult{Checked: 1, Orphaned: 1}) {
 		t.Fatalf("RunOnce: got %+v, want 1 orphaned / 0 stuck-disabled", result)
 	}
 	if len(repo.statusCalls) != 1 || repo.statusCalls[0] != (statusCall{id: 26, valid: false, unlocked: true}) {

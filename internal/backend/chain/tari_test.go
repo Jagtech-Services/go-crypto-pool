@@ -15,12 +15,18 @@ import (
 
 // fakeTariRPC is an in-memory tariNodeRPC test double.
 type fakeTariRPC struct {
+	tip        *tari_generated.TipInfoResponse
+	tipErr     error
 	header     *tari_generated.BlockHeaderResponse
 	headerErr  error
 	blocksByHt map[uint64][]*tari_generated.Block
 	blocksErr  error
 	gotHash    []byte
 	gotHeights []uint64
+}
+
+func (f *fakeTariRPC) GetTipInfo(context.Context) (*tari_generated.TipInfoResponse, error) {
+	return f.tip, f.tipErr
 }
 
 func (f *fakeTariRPC) GetHeaderByHash(_ context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error) {
@@ -42,9 +48,9 @@ func (f *fakeTariRPC) GetBlockByHeight(_ context.Context, heights []uint64) ([]*
 	return f.blocksByHt[heights[0]], nil
 }
 
-func blockWithHash(hashHex string) *tari_generated.Block {
+func blockWithHash(hashHex string, height uint64) *tari_generated.Block {
 	h, _ := hex.DecodeString(hashHex)
-	return &tari_generated.Block{Header: &tari_generated.BlockHeader{Hash: h}}
+	return &tari_generated.Block{Header: &tari_generated.BlockHeader{Hash: h, Height: height}}
 }
 
 func TestTariVerifier_CanonicalAndConfirmed(t *testing.T) {
@@ -56,7 +62,7 @@ func TestTariVerifier_CanonicalAndConfirmed(t *testing.T) {
 			Confirmations: 12,
 			Reward:        60000000,
 		},
-		blocksByHt: map[uint64][]*tari_generated.Block{100: {blockWithHash(hashHex)}},
+		blocksByHt: map[uint64][]*tari_generated.Block{100: {blockWithHash(hashHex, 100)}},
 	}
 	v := newTariVerifierWithRPC(rpc)
 
@@ -87,7 +93,7 @@ func TestTariVerifier_Orphaned(t *testing.T) {
 			Header:        &tari_generated.BlockHeader{Hash: hashBytes, Height: 100},
 			Confirmations: 3,
 		},
-		blocksByHt: map[uint64][]*tari_generated.Block{100: {blockWithHash(canonicalHash)}},
+		blocksByHt: map[uint64][]*tari_generated.Block{100: {blockWithHash(canonicalHash, 100)}},
 	}
 	v := newTariVerifierWithRPC(rpc)
 
@@ -104,15 +110,31 @@ func TestTariVerifier_Orphaned(t *testing.T) {
 }
 
 func TestTariVerifier_NotFound(t *testing.T) {
-	rpc := &fakeTariRPC{headerErr: status.Error(codes.NotFound, "no such header")}
-	v := newTariVerifierWithRPC(rpc)
-
-	got, err := v.Verify(context.Background(), "aabbccdd", 100)
-	if err != nil {
-		t.Fatalf("Verify: unexpected error: %v", err)
+	tip := func(height uint64, synced bool) *tari_generated.TipInfoResponse {
+		return &tari_generated.TipInfoResponse{
+			InitialSyncAchieved: synced,
+			Metadata:            &tari_generated.MetaData{BestBlockHeight: height},
+		}
 	}
-	if got.Found {
-		t.Fatalf("Verify: got Found=true, want false for a not-found header")
+	for _, tc := range []struct {
+		name            string
+		tip             *tari_generated.TipInfoResponse
+		tipErr          error
+		behind, wantErr bool
+	}{
+		{"at height", tip(100, true), nil, false, false},
+		{"below height", tip(99, true), nil, true, false},
+		{"sync in progress", tip(101, false), nil, true, false},
+		{"tip unavailable", nil, errors.New("offline"), false, true},
+		{"no metadata", &tari_generated.TipInfoResponse{}, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := &fakeTariRPC{headerErr: status.Error(codes.NotFound, "no such header"), tip: tc.tip, tipErr: tc.tipErr}
+			got, err := newTariVerifierWithRPC(rpc).Verify(t.Context(), "aabbccdd", 100)
+			if (err != nil) != tc.wantErr || got.Found || got.NodeBehind != tc.behind {
+				t.Fatalf("unexpected result for missing header: %+v, err=%v", got, err)
+			}
+		})
 	}
 }
 
@@ -165,6 +187,7 @@ func TestTariVerifier_NegativeHeight(t *testing.T) {
 // layer is kept even though the real go-tari-grpc-lib/v3 nodeGRPC
 // package DOES accept and honor ctx as of v3.3.0).
 type blockingTariRPC struct {
+	fakeTariRPC
 	release chan struct{}
 }
 
@@ -205,5 +228,32 @@ func TestTariVerifier_CtxCancellationBoundsCallerWait(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("Verify: took %s to return after a 20ms ctx timeout against a permanently-blocked RPC -- ctx cancellation did not bound the caller's wait", elapsed)
+	}
+}
+
+func TestTariVerifierRequiresConsistentEvidence(t *testing.T) {
+	const hash = "01020304"
+	good := &tari_generated.BlockHeaderResponse{Header: blockWithHash(hash, 8).Header}
+	for _, tc := range []struct {
+		name   string
+		lookup *tari_generated.BlockHeaderResponse
+		blocks []*tari_generated.Block
+	}{
+		{"nil lookup", nil, nil},
+		{"missing header", &tari_generated.BlockHeaderResponse{}, nil},
+		{"different lookup hash", &tari_generated.BlockHeaderResponse{Header: blockWithHash("05060708", 8).Header}, []*tari_generated.Block{blockWithHash(hash, 8)}},
+		{"empty stream", good, nil},
+		{"nil block", good, []*tari_generated.Block{nil}},
+		{"missing canonical hash", good, []*tari_generated.Block{blockWithHash("", 8)}},
+		{"wrong height", good, []*tari_generated.Block{blockWithHash("05060708", 9)}},
+		{"ambiguous stream", good, []*tari_generated.Block{blockWithHash(hash, 8), blockWithHash("05060708", 8)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := &fakeTariRPC{header: tc.lookup, blocksByHt: map[uint64][]*tari_generated.Block{8: tc.blocks}}
+			got, err := newTariVerifierWithRPC(rpc).Verify(context.Background(), hash, 8)
+			if err == nil || got.Orphaned || got.Found {
+				t.Fatalf("inconclusive reply resolved the block: %+v, err=%v", got, err)
+			}
+		})
 	}
 }

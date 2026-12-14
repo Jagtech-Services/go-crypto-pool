@@ -2,10 +2,10 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
-	"strings"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/Jagtech-Services/go-tari-lib/v3/nodeGRPC"
@@ -24,6 +24,7 @@ import (
 // the same constraint), so tariNodeRPCAdapter below is the one real
 // place this package touches that singleton.
 type tariNodeRPC interface {
+	GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error)
 	GetHeaderByHash(ctx context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error)
 	GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tari_generated.Block, error)
 }
@@ -39,6 +40,10 @@ type tariNodeRPC interface {
 // to the underlying package-level call, since there is nothing to
 // pass it to.
 type tariNodeRPCAdapter struct{}
+
+func (tariNodeRPCAdapter) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
+	return nodeGRPC.GetTipInfoCtx(ctx)
+}
 
 func (tariNodeRPCAdapter) GetHeaderByHash(ctx context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error) {
 	return nodeGRPC.GetHeaderByHash(hash)
@@ -89,8 +94,8 @@ func newTariVerifierWithRPC(rpc tariNodeRPC) *TariVerifier {
 //  1. GetHeaderByHash(hashHex) — does the base node know this block at
 //     all, and if so at what height/with how many confirmations
 //     (BlockHeaderResponse.Confirmations is the base node's own
-//     tip-depth field — see tari_generated.BlockHeaderResponse's doc
-//     comment, confirmed from base_node.pb.go this session).
+//     tip-depth field). A NotFound response needs one GetTipInfo
+//     call to distinguish a lagging node from a missing block.
 //  2. GetBlocks (wrapped as GetBlockByHeight) at that SAME height — is
 //     the submitted hash still the block the node's current canonical
 //     chain actually has at that height, or has it been superseded by
@@ -142,12 +147,22 @@ func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64)
 		// gave up waiting" must never be silently treated the same
 		// as "the base node confirmed it doesn't have this block".
 		if isTariNotFound(err) {
-			return VerifyResult{Found: false}, nil
+			// A node still syncing to this height cannot provide the
+			// missing-block evidence needed to expire an old submission.
+			tip, tipErr := v.rpc.GetTipInfo(ctx)
+			if tipErr != nil {
+				return VerifyResult{}, fmt.Errorf("chain: tari: checking tip after missing header: %w", tipErr)
+			}
+			if tip.GetMetadata() == nil {
+				return VerifyResult{}, fmt.Errorf("chain: tari: missing tip metadata after missing header")
+			}
+			behind := !tip.GetInitialSyncAchieved() || tip.GetMetadata().GetBestBlockHeight() < uint64(height)
+			return VerifyResult{NodeBehind: behind}, nil
 		}
 		return VerifyResult{}, fmt.Errorf("chain: tari: GetHeaderByHash(%s): %w", hashHex, err)
 	}
-	if headerResp == nil || headerResp.GetHeader() == nil {
-		return VerifyResult{Found: false}, nil
+	if len(hashBytes) == 0 || !bytes.Equal(headerResp.GetHeader().GetHash(), hashBytes) {
+		return VerifyResult{}, fmt.Errorf("chain: tari: missing or mismatched header for %s", hashHex)
 	}
 	if int64(headerResp.GetHeader().GetHeight()) != height {
 		return VerifyResult{}, fmt.Errorf("chain: tari: GetHeaderByHash(%s) returned a header at height %d, but the block was submitted as height %d — refusing to guess which is right",
@@ -161,22 +176,17 @@ func (v *TariVerifier) Verify(ctx context.Context, hashHex string, height int64)
 		return VerifyResult{}, fmt.Errorf("chain: tari: GetBlocks(height=%d): %w", height, err)
 	}
 
-	orphaned := true
-	canonicalHashHex := ""
-	for _, b := range canonicalBlocks {
-		if b == nil || b.GetHeader() == nil {
-			continue
-		}
-		ch := hex.EncodeToString(b.GetHeader().GetHash())
-		if canonicalHashHex == "" {
-			canonicalHashHex = ch
-		}
-		if strings.EqualFold(ch, hashHex) {
-			orphaned = false
-			canonicalHashHex = ch
-			break
-		}
+	// Exactly one height was requested. An incomplete or inconsistent
+	// stream cannot establish that a competing block won that height.
+	if len(canonicalBlocks) != 1 {
+		return VerifyResult{}, fmt.Errorf("chain: tari: expected one canonical block at height %d, got %d", height, len(canonicalBlocks))
 	}
+	header := canonicalBlocks[0].GetHeader()
+	if header.GetHeight() != uint64(height) || len(header.GetHash()) != len(hashBytes) {
+		return VerifyResult{}, fmt.Errorf("chain: tari: missing or inconsistent canonical header at height %d", height)
+	}
+	canonicalHashHex := hex.EncodeToString(header.GetHash())
+	orphaned := !bytes.Equal(header.GetHash(), hashBytes)
 
 	return VerifyResult{
 		Found:         true,
