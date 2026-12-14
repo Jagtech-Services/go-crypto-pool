@@ -330,7 +330,7 @@ func TestIntegrationInsertShareAndBlockAndPartitionPruning(t *testing.T) {
 	}
 }
 
-func TestIntegrationDropOldPartitions(t *testing.T) {
+func TestIntegrationRetainPartitions(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()
 	resetSchema(t, pool)
@@ -368,9 +368,9 @@ func TestIntegrationDropOldPartitions(t *testing.T) {
 	// Drop everything strictly below height 100000 - should remove only
 	// the seed bucket (and its one row), leaving the new-address row
 	// intact.
-	dropped, skipped, err := db.DropOldPartitions(ctx, pool, "SHA3X", "PROP", 100000)
+	dropped, skipped, err := db.RetainPartitions(ctx, pool, "SHA3X", "PROP", "TESTNET", 100000, false)
 	if err != nil {
-		t.Fatalf("DropOldPartitions: %v", err)
+		t.Fatalf("RetainPartitions: %v", err)
 	}
 	if len(dropped) != 1 {
 		t.Fatalf("expected exactly 1 partition dropped, got %d: %v", len(dropped), dropped)
@@ -384,13 +384,13 @@ func TestIntegrationDropOldPartitions(t *testing.T) {
 		t.Fatalf("counting old-addr shares: %v", err)
 	}
 	if remainingOld != 0 {
-		t.Errorf("expected old-addr rows to be gone after DropOldPartitions, found %d", remainingOld)
+		t.Errorf("expected old-addr rows to be gone after RetainPartitions, found %d", remainingOld)
 	}
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM shares WHERE payment_address = 'new-addr'").Scan(&remainingNew); err != nil {
 		t.Fatalf("counting new-addr shares: %v", err)
 	}
 	if remainingNew != 1 {
-		t.Errorf("expected new-addr row to survive DropOldPartitions untouched, found %d", remainingNew)
+		t.Errorf("expected new-addr row to survive RetainPartitions untouched, found %d", remainingNew)
 	}
 
 	after, err := db.ListHeightPartitions(ctx, pool, "SHA3X", "PROP")

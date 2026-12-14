@@ -2,7 +2,7 @@ package db_test
 
 // Integration tests for the CRITICAL retention-vs-unresolved-block fix
 // (see internal/backend/retention/retention.go's package doc comment
-// and internal/backend/db/partition.go's DropOldPartitions doc
+// and internal/backend/db/partition.go's RetainPartitions doc
 // comment) against a REAL Postgres instance. Set GCPOOL_TEST_DSN to
 // run them — see integration_test.go's package doc comment for the
 // exact setup.
@@ -20,13 +20,16 @@ package db_test
 // property, that is worth approximately nothing.
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/db"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/metrics"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/retention"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -53,8 +56,12 @@ func (a retentionTestAdapter) ListHeightPartitions(ctx context.Context, algo, po
 	return out, nil
 }
 
-func (a retentionTestAdapter) DropOldPartitions(ctx context.Context, algo, poolType string, belowHeight int64) ([]string, []retention.SkippedPartition, error) {
-	dropped, skipped, err := db.DropOldPartitions(ctx, a.pool, algo, poolType, belowHeight)
+func (a retentionTestAdapter) ChainTipHeight(ctx context.Context, algo, network string) (int64, bool, error) {
+	return db.NewRepository(a.pool).ChainTipHeight(ctx, algo, network)
+}
+
+func (a retentionTestAdapter) RetainPartitions(ctx context.Context, algo, poolType, network string, belowHeight int64, dryRun bool) ([]string, []retention.SkippedPartition, error) {
+	dropped, skipped, err := db.RetainPartitions(ctx, a.pool, algo, poolType, network, belowHeight, dryRun)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -122,10 +129,16 @@ func TestIntegrationRetentionRunOnceDropsPartitionWithNoUnresolvedBlocks(t *test
 	}
 
 	m := metrics.New("test-retention-preserve")
+	recordTip(t, repo, "SHA3X", "TESTNET", 500020, time.Now())
 	runner := retention.New(retentionTestAdapter{pool: pool}, retention.Config{
+		Network: "TESTNET",
 		Targets: []retention.Target{{Algo: "SHA3X", PoolType: "PROP", RetentionBlocks: 100000}},
 		Metrics: m,
 	})
+	preview := runner.Preview(ctx)
+	if preview.Errors != 0 || len(preview.Targets[0].WouldDrop) != 1 || preview.PartitionsDropped != 0 {
+		t.Fatalf("preview: %+v", preview)
+	}
 	result := runner.RunOnce(ctx)
 
 	if result.Errors != 0 {
@@ -227,13 +240,19 @@ func TestIntegrationRetentionRunOnceSkipsPartitionWithUnresolvedBlock(t *testing
 
 	var logLines []string
 	m := metrics.New("test-retention-skip")
+	recordTip(t, repo, "SHA3X", "TESTNET", 500020, time.Now())
 	runner := retention.New(retentionTestAdapter{pool: pool}, retention.Config{
+		Network: "TESTNET",
 		Targets: []retention.Target{{Algo: "SHA3X", PoolType: "SOLO", RetentionBlocks: 100000}},
 		Metrics: m,
 		Logf: func(format string, args ...any) {
 			logLines = append(logLines, fmt.Sprintf(format, args...))
 		},
 	})
+	preview := runner.Preview(ctx)
+	if preview.Errors != 0 || len(preview.Targets[0].WouldDrop) != 0 || preview.PartitionsSkipped != 1 {
+		t.Fatalf("preview missed pending block: %+v", preview)
+	}
 	result := runner.RunOnce(ctx)
 
 	if result.Errors != 0 {
@@ -309,5 +328,177 @@ func TestIntegrationRetentionRunOnceSkipsPartitionWithUnresolvedBlock(t *testing
 	}
 	if got := testutil.ToFloat64(m.RetentionPartitionsDroppedTotal.WithLabelValues("SHA3X", "SOLO")); got != 0 {
 		t.Errorf("RetentionPartitionsDroppedTotal = %v, want 0", got)
+	}
+}
+
+func recordTip(t *testing.T, repo *db.Repository, algo, network string, height int64, when time.Time) {
+	t.Helper()
+	if err := repo.UpsertNetworkState(t.Context(), algo, network, db.NetworkState{
+		Height: height, PolledAt: when, Source: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIntegrationRetentionNeedsRecentTipForThisChain(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	resetSchema(t, pool)
+	if err := db.ApplyMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	repo := db.NewRepository(pool)
+	// Standalone XMR must never inherit the RXM poller's tip. A far
+	// future share also must not move the cutoff for the old bucket.
+	for _, height := range []int64{25, 150010, 500010} {
+		if err := repo.InsertShare(ctx, db.Share{
+			Algo: "XMR", Network: "TESTNET", PoolType: "PROP", PoolID: 1,
+			BlockHeight: height, Shares: 1, PaymentAddress: "miner", Identifier: "worker",
+			Timestamp: 1700000000,
+		}, db.HeightPartitionBucketSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := retention.New(retentionTestAdapter{pool}, retention.Config{
+		Network: "TESTNET",
+		Targets: []retention.Target{{Algo: "XMR", PoolType: "PROP", RetentionBlocks: 100000}},
+	})
+	now := time.Now()
+	recordTip(t, repo, "RXM", "TESTNET", 500010, now)
+	recordTip(t, repo, "XMR", "MAINNET", 500010, now)
+	for _, tc := range []struct {
+		name   string
+		height int64
+		sample time.Time
+		want   int
+	}{
+		{"no matching tip", 0, time.Time{}, 0},
+		{"stale high tip", 500010, now.Add(-2 * time.Hour), 0},
+		{"future timestamp", 500010, now.Add(2 * time.Hour), 0},
+		{"last live height in old bucket", 199998, now, 0},
+		{"first safe cutoff", 199999, now, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.sample.IsZero() {
+				recordTip(t, repo, "XMR", "TESTNET", tc.height, tc.sample)
+			}
+			preview := runner.Preview(ctx)
+			if preview.Errors != 0 || len(preview.Targets[0].WouldDrop) != tc.want || preview.PartitionsDropped != 0 {
+				t.Fatalf("preview: %+v", preview)
+			}
+			result := runner.RunOnce(ctx)
+			if result.Errors != 0 || result.PartitionsDropped != tc.want {
+				t.Fatalf("apply: %+v", result)
+			}
+			shares, err := repo.SharesAtHeight(ctx, "XMR", "PROP", 25)
+			if err != nil || len(shares) != 1-tc.want {
+				t.Fatalf("old bucket: %d shares, err=%v", len(shares), err)
+			}
+		})
+	}
+}
+
+func TestIntegrationRetentionRefusesOtherNetworksShares(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	resetSchema(t, pool)
+	if err := db.ApplyMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	repo := db.NewRepository(pool)
+	for _, network := range []string{"MAINNET", "TESTNET"} {
+		if err := repo.InsertShare(ctx, db.Share{
+			Algo: "RXM", Network: network, PoolType: "PPLNS", PoolID: 1, BlockHeight: 4,
+			Shares: 1, PaymentAddress: "miner", Identifier: "worker", Timestamp: 1700000000,
+		}, db.HeightPartitionBucketSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, preview := range []bool{true, false} {
+		names, skipped, err := db.RetainPartitions(ctx, pool, "RXM", "PPLNS", "MAINNET", 100000, preview)
+		if err == nil || !strings.Contains(err.Error(), "outside MAINNET") || len(names)+len(skipped) != 0 {
+			t.Fatalf("preview=%t: names=%v, skipped=%v, err=%v", preview, names, skipped, err)
+		}
+	}
+	shares, err := repo.SharesAtHeight(ctx, "RXM", "PPLNS", 4)
+	if err != nil || len(shares) != 2 {
+		t.Fatalf("expected both shares retained, got %d, err=%v", len(shares), err)
+	}
+}
+
+// A PPLNS walk starting at 100000 can still use the last share at 99999.
+// Exercise the real lock conflict, committed pending row and final release.
+func TestIntegrationRetentionPPLNSAcrossBuckets(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	resetSchema(t, pool)
+	if err := db.ApplyMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	repo := db.NewRepository(pool)
+	if err := repo.InsertShare(ctx, db.Share{
+		Algo: "C29", Network: "TESTNET", PoolType: "PPLNS", PoolID: 1, BlockHeight: 99999,
+		Shares: 5, PaymentAddress: "miner", Identifier: "worker", Timestamp: 1700000000,
+	}, db.HeightPartitionBucketSize); err != nil {
+		t.Fatal(err)
+	}
+	run := func(preview bool) ([]string, []db.SkippedPartition, error) {
+		return db.RetainPartitions(ctx, pool, "C29", "PPLNS", "TESTNET", 100000, preview)
+	}
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(context.Background())
+	var id int64
+	if err := writer.QueryRow(ctx, `INSERT INTO blocks
+		(algo, network, pool_type, hash, height, difficulty, shares, block_timestamp, unlocked, valid)
+		VALUES ('C29','TESTNET','PPLNS','pending-at-boundary',100000,5,5,1700000001,false,true)
+		RETURNING id`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	var lockErr *pgconn.PgError
+	if names, _, err := run(false); !errors.As(err, &lockErr) || lockErr.Code != "55P03" || len(names) != 0 {
+		t.Fatalf("concurrent block writer: got %v, %v", names, err)
+	}
+	if err := writer.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, preview := range []bool{true, false} {
+		names, skipped, err := run(preview)
+		if err != nil || len(names) != 0 || len(skipped) != 1 || skipped[0].BlockID != id {
+			t.Fatalf("preview=%v, names=%v, skipped=%v, err=%v", preview, names, skipped, err)
+		}
+	}
+	if rows, err := repo.SharesAtHeight(ctx, "C29", "PPLNS", 99999); err != nil || len(rows) != 1 {
+		t.Fatalf("expected the preceding share to survive, rows=%v err=%v", rows, err)
+	}
+	if err := repo.SetBlockStatus(ctx, id, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if names, skipped, err := run(false); err != nil || len(names) != 1 || len(skipped) != 0 {
+		t.Fatalf("resolved block: names=%v, skipped=%v, err=%v", names, skipped, err)
+	}
+}
+
+func TestIntegrationRetentionRespectsSearchPath(t *testing.T) {
+	pool := testPool(t)
+	ctx := t.Context()
+	resetSchema(t, pool)
+	if err := db.ApplyMigrations(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	// A namesake parent in another schema cannot contribute a spurious
+	// cutoff or trick the current schema into dropping an unrelated table.
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA other_pool;
+		CREATE TABLE other_pool.shares_rxm_solo (height bigint) PARTITION BY RANGE (height);
+		CREATE TABLE other_pool.unrelated PARTITION OF other_pool.shares_rxm_solo
+			FOR VALUES FROM (0) TO (50)`); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(context.Background(), "DROP SCHEMA other_pool CASCADE")
+	parts, err := db.ListHeightPartitions(ctx, pool, "RXM", "SOLO")
+	if err != nil || len(parts) != 1 || parts[0].RangeEnd != db.HeightPartitionBucketSize {
+		t.Fatalf("unexpected partitions: %+v, err=%v", parts, err)
 	}
 }
