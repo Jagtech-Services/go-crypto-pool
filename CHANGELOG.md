@@ -1,5 +1,37 @@
 # Changelog
 
+## [2.0.0](https://github.com/Jagtech-Services/go-crypto-pool/compare/go-crypto-pool-v1.5.0...go-crypto-pool-v2.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **backend:** RXM force-payment requests now require an explicit XMR or XTM currency. Legacy RXM totals and payments default to XMR. Monetary and unresolved-payout metrics gain a currency label.
+
+### Features
+
+* **leaf:** bind RXM finding shares to their Tari block ([72167f6](https://github.com/Jagtech-Services/go-crypto-pool/commit/72167f61c5958b467bc2f53cafe158a6245aba9f))
+* **payout:** calculate atomic share rates with exact rounding ([544c2b5](https://github.com/Jagtech-Services/go-crypto-pool/commit/544c2b57c5143ebc5bcab547888320f427dc2d1c))
+
+
+### Bug Fixes
+
+* **backend:** deduplicate chain reports and bind each RXM finder once ([f1e44f6](https://github.com/Jagtech-Services/go-crypto-pool/commit/f1e44f6ad23a8b7df5a210587ffed00d09e8c8e8))
+* **backend:** isolate block verification and payout shares by network ([3d1a086](https://github.com/Jagtech-Services/go-crypto-pool/commit/3d1a0864a58ddc192e1de9d35c0e5d7bfc301223))
+* **backend:** scope balances and early payout requests by currency ([fba9c7b](https://github.com/Jagtech-Services/go-crypto-pool/commit/fba9c7bcde866109b53a2c05c4cd2840a684563d))
+* **backend:** validate share credit and own initial block status ([17641a7](https://github.com/Jagtech-Services/go-crypto-pool/commit/17641a73b55bc7187a0a28bf2fe5de39a0d70542))
+* **backend:** verify the paying Tari algorithm and require wallet evidence ([ddcd70d](https://github.com/Jagtech-Services/go-crypto-pool/commit/ddcd70dc1196f76e4e8f10f1eb7ba67f6002295f))
+* **chain:** verify merge-mined Tari by hash and match its coinbase receipt ([92107ef](https://github.com/Jagtech-Services/go-crypto-pool/commit/92107ef6e23c5dd237ebc219851e0ff22718d333))
+* **ci:** use the repository token and dispatch release checks and builds ([2814077](https://github.com/Jagtech-Services/go-crypto-pool/commit/281407706c1d132632b9dcc8c5ed27cc91d01def))
+* **direct:** report a consistent backend health snapshot ([7cd67f4](https://github.com/Jagtech-Services/go-crypto-pool/commit/7cd67f43344a088b70fb49b534880dc3fbbd182e))
+* **leaf:** bound slow writes and retire upstream connections on reconnect ([ae6c3af](https://github.com/Jagtech-Services/go-crypto-pool/commit/ae6c3af4d862c8f829d5d7b13731f8864c140f09))
+* **leaflib:** reject pushes racing with outbound queue teardown ([4b6dc3f](https://github.com/Jagtech-Services/go-crypto-pool/commit/4b6dc3fb1f38b93acdaf1e3bd1129aeaa52f9bca))
+* migrate to Jagtech-Services org and move solo-mode nodeGRPC onto go-tari-lib/v3's new ctx-cancellable functions ([eb49e29](https://github.com/Jagtech-Services/go-crypto-pool/commit/eb49e29899dfd5ccd72bbe9b0b085f61af9a9693))
+* **payout:** settle verified Tari rewards against originating RXM work ([a240460](https://github.com/Jagtech-Services/go-crypto-pool/commit/a240460cc9ec8707d5061081d6bdd63d2ad3c6ba))
+* **proxy:** restart dashboard refresh when the interval changes ([469e58d](https://github.com/Jagtech-Services/go-crypto-pool/commit/469e58dc56df8c13d77c3d389dc3347bbc14f2d1))
+* **retention:** bound cleanup by fresh chain state and pending payouts ([767f306](https://github.com/Jagtech-Services/go-crypto-pool/commit/767f3065030ca0b6f1340b4178afc29e29d44513))
+* **unlocker:** keep immature blocks and inconclusive lookups pending ([1d0cd1e](https://github.com/Jagtech-Services/go-crypto-pool/commit/1d0cd1ee26aaa46f64e5297e9c09e2536ed38d42))
+* **validator:** retry empty RandomX service responses ([9c41383](https://github.com/Jagtech-Services/go-crypto-pool/commit/9c4138378792ccb1be197851a8912ef74b193778))
+
 ## [1.5.0](https://github.com/Snipa22/go-crypto-pool/compare/go-crypto-pool-v1.4.1...go-crypto-pool-v1.5.0) (2026-10-03)
 
 
