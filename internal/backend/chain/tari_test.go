@@ -2,9 +2,12 @@
 package chain
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,12 +24,22 @@ type fakeTariRPC struct {
 	headerErr  error
 	blocksByHt map[uint64][]*tari_generated.Block
 	blocksErr  error
+	diff       *tari_generated.NetworkDifficultyResponse
+	diffErr    error
 	gotHash    []byte
 	gotHeights []uint64
+	diffHeight uint64
+	askedTip   bool
 }
 
 func (f *fakeTariRPC) GetTipInfo(context.Context) (*tari_generated.TipInfoResponse, error) {
+	f.askedTip = true
 	return f.tip, f.tipErr
+}
+
+func (f *fakeTariRPC) GetNetworkDiff(_ context.Context, height uint64) (*tari_generated.NetworkDifficultyResponse, error) {
+	f.diffHeight = height
+	return f.diff, f.diffErr
 }
 
 func (f *fakeTariRPC) GetHeaderByHash(_ context.Context, hash []byte) (*tari_generated.BlockHeaderResponse, error) {
@@ -255,5 +268,218 @@ func TestTariVerifierRequiresConsistentEvidence(t *testing.T) {
 				t.Fatalf("inconclusive reply resolved the block: %+v, err=%v", got, err)
 			}
 		})
+	}
+}
+
+const auxHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func auxiliaryRPC() *fakeTariRPC {
+	block := func() *tari_generated.Block {
+		b := blockWithHash(auxHash, 900)
+		b.Header.Pow = &tari_generated.ProofOfWork{PowAlgo: uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXM)}
+		return b
+	}
+	target := uint64(1234)
+	return &fakeTariRPC{
+		header: &tari_generated.BlockHeaderResponse{
+			Header:        block().Header,
+			Reward:        987654,
+			Confirmations: 23,
+			Difficulty:    9876, // achieved
+		},
+		diff: &tari_generated.NetworkDifficultyResponse{
+			Height:             900,
+			PowAlgo:            uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXM),
+			Difficulty:         617, // unadjusted
+			AdjustedDifficulty: &target,
+		},
+		blocksByHt: map[uint64][]*tari_generated.Block{900: {block()}},
+	}
+}
+
+func TestMergeMinedLegResolvesTariHeightIndependently(t *testing.T) {
+	for _, rxmHeight := range []int64{80, 900, 89000} {
+		rpc := auxiliaryRPC()
+		native := newTariVerifierWithRPC(rpc)
+		got, err := native.MergeMinedLeg().Verify(t.Context(), strings.ToUpper(auxHash), rxmHeight)
+		if err != nil || !got.Found || got.Orphaned || got.ChainHeight != 900 || got.CanonicalHash != auxHash ||
+			got.TargetDifficulty != 1234 || got.Reward != 987654 || got.Confirmations != 23 || len(got.CanonicalOutputs) != 0 {
+			t.Fatalf("RXM height %d: result = %+v, err = %v", rxmHeight, got, err)
+		}
+		if hex.EncodeToString(rpc.gotHash) != auxHash || rpc.diffHeight != 900 || len(rpc.gotHeights) != 1 || rpc.gotHeights[0] != 900 {
+			t.Fatalf("RXM height %d: requested hash %x, diff %d, block %v", rxmHeight, rpc.gotHash, rpc.diffHeight, rpc.gotHeights)
+		}
+		// Building the auxiliary verifier cannot relax the native verifier
+		// even when they share a connection and the hash is RandomXM.
+		rpc.diffHeight = 0
+		if _, err := native.Verify(t.Context(), auxHash, 899); err == nil {
+			t.Fatal("native verifier accepted a different Tari height")
+		}
+		if got, err := native.Verify(t.Context(), auxHash, 900); err != nil || got.ChainHeight != 900 ||
+			got.TargetDifficulty != 0 || rpc.diffHeight != 0 {
+			t.Fatalf("unexpected native result %+v, diff query height %d, err=%v", got, rpc.diffHeight, err)
+		}
+	}
+}
+
+func TestMergeMinedLegCanonicalOutputs(t *testing.T) {
+	rpc := auxiliaryRPC()
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	block := rpc.blocksByHt[900][0]
+	block.Body = &tari_generated.AggregateBody{Outputs: []*tari_generated.TransactionOutput{
+		nil, {}, {Commitment: first}, {Commitment: first[:31]}, {Commitment: make([]byte, 33)}, {Commitment: second},
+	}}
+	native := newTariVerifierWithRPC(rpc)
+	aux := native.MergeMinedLeg()
+	got, err := aux.Verify(t.Context(), auxHash, 500)
+	if err != nil || len(got.CanonicalOutputs) != 2 || !bytes.Equal(got.CanonicalOutputs[0], first) || !bytes.Equal(got.CanonicalOutputs[1], second) {
+		t.Fatalf("unexpected canonical commitments %x, err=%v", got.CanonicalOutputs, err)
+	}
+	first[0] = 3
+	if got.CanonicalOutputs[0][0] != 1 {
+		t.Fatal("result retained mutable RPC output")
+	}
+	got, err = native.Verify(t.Context(), auxHash, 900)
+	if err != nil || len(got.CanonicalOutputs) != 0 {
+		t.Fatalf("native block returned merge-mining commitments: %+v, err=%v", got, err)
+	}
+
+	// The winner at the same Tari height can use a different algorithm.
+	block.Header.Hash = bytes.Repeat([]byte{4}, 32)
+	block.Header.Pow.PowAlgo = uint64(tari_generated.PowAlgo_POW_ALGOS_SHA3X)
+	got, err = aux.Verify(t.Context(), auxHash, 500)
+	if err != nil || !got.Found || !got.Orphaned || got.ChainHeight != 900 || got.CanonicalHash != hex.EncodeToString(block.Header.Hash) ||
+		got.Reward != 0 || got.TargetDifficulty != 0 || len(got.CanonicalOutputs) != 0 {
+		t.Fatalf("unexpected orphan evidence %+v, err=%v", got, err)
+	}
+}
+
+func TestMergeMinedLegUnknownHashDoesNotCompareTips(t *testing.T) {
+	rpc := &fakeTariRPC{headerErr: status.Error(codes.NotFound, "not known")}
+	aux := newTariVerifierWithRPC(rpc).MergeMinedLeg()
+	got, err := aux.Verify(t.Context(), auxHash, 1)
+	if err != nil || got.Found || got.NodeBehind || got.ChainHeight != 0 || rpc.askedTip || rpc.diffHeight != 0 || len(rpc.gotHeights) != 0 {
+		t.Fatalf("missing header produced evidence %+v, err=%v, rpc=%+v", got, err, rpc)
+	}
+	rpc.headerErr = status.Error(codes.Unavailable, "offline")
+	if _, err := aux.Verify(t.Context(), auxHash, 1); err == nil {
+		t.Fatal("node failure treated as an unknown hash")
+	}
+}
+
+func TestMergeMinedLegRejectsInvalidEvidence(t *testing.T) {
+	otherAlgo := uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXT)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*fakeTariRPC)
+	}{
+		{"nil response", func(r *fakeTariRPC) { r.header = nil }},
+		{"missing header", func(r *fakeTariRPC) { r.header.Header = nil }},
+		{"different hash", func(r *fakeTariRPC) { r.header.Header.Hash[0]++ }},
+		{"missing proof", func(r *fakeTariRPC) { r.header.Header.Pow = nil }},
+		{"wrong proof", func(r *fakeTariRPC) { r.header.Header.Pow.PowAlgo = otherAlgo }},
+		{"zero height", func(r *fakeTariRPC) { r.header.Header.Height = 0 }},
+		{"height overflow", func(r *fakeTariRPC) { r.header.Header.Height = math.MaxInt64 + 1 }},
+		{"zero reward", func(r *fakeTariRPC) { r.header.Reward = 0 }},
+		{"reward overflow", func(r *fakeTariRPC) { r.header.Reward = math.MaxInt64 + 1 }},
+		{"depth overflow", func(r *fakeTariRPC) { r.header.Confirmations = math.MaxInt64 + 1 }},
+		{"canonical RPC failed", func(r *fakeTariRPC) { r.blocksErr = errors.New("offline") }},
+		{"no canonical block", func(r *fakeTariRPC) { r.blocksByHt = nil }},
+		{"nil canonical block", func(r *fakeTariRPC) { r.blocksByHt[900][0] = nil }},
+		{"duplicate canonical block", func(r *fakeTariRPC) { r.blocksByHt[900] = append(r.blocksByHt[900], r.blocksByHt[900][0]) }},
+		{"different canonical height", func(r *fakeTariRPC) { r.blocksByHt[900][0].Header.Height = 500 }},
+		{"truncated canonical hash", func(r *fakeTariRPC) { r.blocksByHt[900][0].Header.Hash = []byte{1} }},
+		{"missing canonical proof", func(r *fakeTariRPC) { r.blocksByHt[900][0].Header.Pow = nil }},
+		{"conflicting canonical proof", func(r *fakeTariRPC) { r.blocksByHt[900][0].Header.Pow.PowAlgo = otherAlgo }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := auxiliaryRPC()
+			tc.mutate(rpc)
+			got, err := newTariVerifierWithRPC(rpc).MergeMinedLeg().Verify(t.Context(), auxHash, 500)
+			if err == nil || got.Found || got.Orphaned || got.Reward != 0 || got.TargetDifficulty != 0 {
+				t.Fatalf("inconsistent response resolved block %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestMergeMinedLegRejectsInvalidSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		hash   string
+		height int64
+	}{
+		{auxHash, 0}, {auxHash, -1}, {auxHash[:62], 1}, {auxHash + "ff", 1}, {strings.Repeat("z", 64), 1},
+	} {
+		rpc := auxiliaryRPC()
+		_, err := newTariVerifierWithRPC(rpc).MergeMinedLeg().Verify(t.Context(), tc.hash, tc.height)
+		if err == nil || rpc.gotHash != nil {
+			t.Fatalf("invalid submission %+v reached node or succeeded, err=%v", tc, err)
+		}
+	}
+}
+
+func TestMergeMinedLegUnavailableTargetStillVerifiesBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*fakeTariRPC)
+	}{
+		{"RPC unavailable", func(r *fakeTariRPC) { r.diffErr = status.Error(codes.Unavailable, "offline") }},
+		{"nil response", func(r *fakeTariRPC) { r.diff = nil }},
+		{"wrong height", func(r *fakeTariRPC) { r.diff.Height = 500 }},
+		{"wrong algorithm", func(r *fakeTariRPC) { r.diff.PowAlgo = uint64(tari_generated.PowAlgo_POW_ALGOS_RANDOMXT) }},
+		{"legacy node", func(r *fakeTariRPC) { r.diff.AdjustedDifficulty = nil }},
+		{"zero", func(r *fakeTariRPC) { *r.diff.AdjustedDifficulty = 0 }},
+		{"overflow", func(r *fakeTariRPC) { *r.diff.AdjustedDifficulty = math.MaxInt64 + 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rpc := auxiliaryRPC()
+			tc.mutate(rpc)
+			got, err := newTariVerifierWithRPC(rpc).MergeMinedLeg().Verify(t.Context(), auxHash, 500)
+			if err != nil || !got.Found || got.Orphaned || got.TargetDifficulty != 0 || got.Reward != 987654 || got.ChainHeight != 900 {
+				t.Fatalf("expected canonical block with no verified target, got %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+// The pinned nodeGRPC.GetNetworkDiff uses context.Background. Even when
+// the optional lookup blocks, caller cancellation must abort verification.
+type blockingDifficultyRPC struct {
+	*fakeTariRPC
+	started, release chan struct{}
+}
+
+func (r *blockingDifficultyRPC) GetNetworkDiff(context.Context, uint64) (*tari_generated.NetworkDifficultyResponse, error) {
+	close(r.started)
+	<-r.release
+	return r.diff, nil
+}
+
+func TestMergeMinedLegCancellationDuringDifficulty(t *testing.T) {
+	rpc := &blockingDifficultyRPC{auxiliaryRPC(), make(chan struct{}), make(chan struct{})}
+	defer close(rpc.release)
+	aux := newTariVerifierWithRPC(rpc).MergeMinedLeg()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := aux.Verify(ctx, auxHash, 500)
+		done <- err
+	}()
+	select {
+	case <-rpc.started:
+		cancel()
+	case err := <-done:
+		t.Fatalf("verification returned before difficulty lookup: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("difficulty lookup never started")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || len(rpc.gotHeights) != 0 {
+			t.Fatalf("verification continued after cancellation: heights=%v, err=%v", rpc.gotHeights, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller remained blocked after cancellation")
 	}
 }

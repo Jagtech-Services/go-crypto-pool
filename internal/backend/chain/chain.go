@@ -14,11 +14,9 @@
 // Two production implementations exist, one per coin family this
 // codebase's ALGO_* enum spans:
 //
-//   - TariVerifier (tari.go): ALGO_RXT/ALGO_C29/ALGO_SHA3X, backed by a
-//     real Tari base node over GRPC (GetHeaderByHash + GetBlocks, via
-//     go-tari-grpc-lib/v3's nodeGRPC package — the same library
-//     internal/leaflib/solo's GRPCNodeClient already depends on).
-//   - MoneroVerifier (monero.go): ALGO_RXM, backed by a real monerod
+//   - TariVerifier (tari.go) handles ALGO_RXT/ALGO_C29/ALGO_SHA3X and
+//     the merge-mined Tari leg of ALGO_RXM via a Tari base node.
+//   - MoneroVerifier (monero.go) handles primary ALGO_RXM via a monerod
 //     JSON-RPC 2.0 get_block_header_by_height call.
 //
 // Package internal/backend/unlocker is this package's only production
@@ -32,8 +30,9 @@ import "context"
 // VerifyResult is the coin-agnostic outcome of checking one submitted
 // (hash, height) pair against a real node/daemon.
 type VerifyResult struct {
-	// Found means the lookup produced chain evidence for this height.
-	// When false, check NodeBehind before applying a missing-block timeout.
+	// Found means the lookup produced chain evidence for this block.
+	// Missing merge-mined headers have no known Tari height, so they
+	// cannot be expired by comparing a tip with the submitted RXM height.
 	Found bool
 
 	// NodeBehind means the node is still syncing or has yet to reach the
@@ -42,7 +41,7 @@ type VerifyResult struct {
 
 	// Orphaned reports whether the submitted hash, despite once being a
 	// real block the node had validated, is NOT (or is no longer) part
-	// of the node's current canonical/main chain at the submitted
+	// of the node's current canonical/main chain at the verified
 	// height — i.e. it was reorged away. Only meaningful when Found is
 	// true.
 	Orphaned bool
@@ -53,29 +52,32 @@ type VerifyResult struct {
 	Confirmations int64
 
 	// CanonicalHash is the hex-encoded hash of whatever block the node
-	// currently considers canonical at the submitted height — equal to
+	// currently considers canonical at the verified height — equal to
 	// the hash the caller submitted unless Orphaned is true. Populated
 	// on a best-effort basis for logging/diagnostics; callers should
 	// key their decisions off Orphaned, not off comparing this field
 	// themselves.
 	CanonicalHash string
 
-	// Reward is the real coinbase reward for this block, as reported
-	// live by the node/daemon in the SAME real RPC response Verify
-	// already makes for hash/orphan/confirmation checking — no
-	// additional RPC call is needed for either coin family:
-	//   - Tari: BlockHeaderResponse.GetReward() (confirmed present on
-	//     the real GetHeaderByHash response this session).
-	//   - Monero: the real get_block_header_by_height response's own
-	//     "reward" field (confirmed present via a real live daemon
-	//     call this session).
-	// This is deliberately the REAL, CURRENT reward at verification
-	// time, not whatever value (if any) was recorded on the blocks
-	// row at submission time — block rewards can change (halvings,
-	// protocol changes) between submission and maturity, and a payout
-	// engine paying out a stale reward would be a real, if rare,
-	// correctness bug. Only meaningful when Found is true and
-	// Orphaned is false; 0 for an orphaned/not-found result.
+	// ChainHeight is the height established by Tari's header and canonical
+	// block lookup. For merge-mined Tari it can differ from the RXM job
+	// height, which remains the key for selecting shares.
+	ChainHeight int64
+
+	// TargetDifficulty is the historical adjusted RandomXM target for a
+	// canonical merge-mined Tari block. Zero means unavailable. PPS and
+	// PPLNS must wait for a verified target. SOLO does not use it.
+	TargetDifficulty int64
+
+	// CanonicalOutputs contains 32-byte output commitments from a matching
+	// canonical merge-mined Tari block. Callers must separately confirm
+	// wallet ownership and coinbase status before crediting any output.
+	CanonicalOutputs [][]byte
+
+	// Reward comes from the current block header lookup. For Tari it
+	// includes fees and covers all coinbases. The auxiliary payout must
+	// independently establish the pool wallet's share of that total.
+	// Only meaningful for a found, canonical block.
 	Reward int64
 }
 
@@ -86,12 +88,10 @@ type VerifyResult struct {
 // mirroring internal/leaflib/solo's own NodeClient interface's role for
 // block-template fetching.
 type ChainVerifier interface {
-	// Verify checks hashHex (lowercase-or-uppercase hex, either is
-	// accepted) at height against the real chain this ChainVerifier is
-	// configured against. It returns a non-nil error only for a genuine
-	// operational failure (RPC/network/decode error) — "block not found
-	// (yet)" is reported via VerifyResult.Found == false with a nil
-	// error, not as an error, since that is an entirely expected steady
-	// -state outcome for a freshly-submitted block.
+	// Verify checks a hex-encoded hash at the submitted height. For
+	// merge-mined Tari, height is the RXM job height and the verifier
+	// resolves the Tari height by hash. A missing block returns Found
+	// false and a nil error. Invalid inputs, inconsistent evidence and
+	// failures of required RPCs return an error.
 	Verify(ctx context.Context, hashHex string, height int64) (VerifyResult, error)
 }
