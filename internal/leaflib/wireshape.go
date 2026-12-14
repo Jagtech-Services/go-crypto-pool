@@ -3,8 +3,10 @@ package leaflib
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"sync"
+	"time"
 
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
@@ -316,4 +318,40 @@ func (h *JobHistory[J]) Len() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.list)
+}
+
+// Clear drops work issued to the previous miner on this connection.
+func (h *JobHistory[J]) Clear() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	clear(h.log)
+	h.list = nil
+}
+
+// ShareReplyWriteBound caps the time spent waiting on a slow miner.
+const ShareReplyWriteBound = 5 * time.Second
+
+func WriteJSONWithin(mc *ManagedConnection, logger *log.Logger, prefix, sessionID string, v any, d time.Duration) {
+	buf, err := json.Marshal(v)
+	if err != nil {
+		logger.Printf("%s: failed to marshal response for session %s: %v", prefix, sessionID, err)
+		return
+	}
+	buf = append(buf, '\n')
+	if err := mc.WriteWithin(buf, d); errors.Is(err, ErrWriteTimeout) {
+		logger.Printf("%s: session %s (%s): reply not written within %s, write timed out (peer not draining)", prefix, sessionID, mc.RemoteAddr(), d)
+	}
+}
+
+func WriteJSONAsync(mc *ManagedConnection, logger *log.Logger, prefix, sessionID string, v any) {
+	buf, err := json.Marshal(v)
+	if err != nil {
+		logger.Printf("%s: failed to marshal response for session %s: %v", prefix, sessionID, err)
+		return
+	}
+	buf = append(buf, '\n')
+	if err := mc.TryWrite(buf); errors.Is(err, ErrPushQueueOverflow) {
+		logger.Printf("%s: disconnecting session %s (%s): peer did not drain %d queued outbound messages, treating it as dead rather than blocking a shared worker goroutine on its socket (reason=%s)",
+			prefix, sessionID, mc.RemoteAddr(), outboundQueueDepth, CloseReasonPushQueueOverflow)
+	}
 }

@@ -78,7 +78,7 @@ func TestMultiPortTiers_DifferentStartingDifficulties(t *testing.T) {
 		if sess == nil {
 			t.Fatalf("tier %d: no session found for login address %q", i, addr)
 		}
-		if got := sess.currentDifficulty.Load(); got != diff {
+		if got := sess.CurrentDifficulty.Load(); got != diff {
 			t.Errorf("tier %d (listener %s): currentDifficulty = %d, want %d (this tier's configured starting difficulty)", i, listeners[i].Addr(), got, diff)
 		}
 	}

@@ -243,7 +243,7 @@ func waitForShareCount(t *testing.T, tr *fakeShareTransport, want int) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fakeShareTransport.shareCount() never reached %d within the test deadline, got %d", want, tr.shareCount())
+			t.Fatalf("fakeShareTransport.ShareCount() never reached %d within the test deadline, got %d", want, tr.shareCount())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -257,7 +257,7 @@ func waitForBlockCount(t *testing.T, tr *fakeShareTransport, want int) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fakeShareTransport.blockCount() never reached %d within the test deadline, got %d", want, tr.blockCount())
+			t.Fatalf("fakeShareTransport.BlockCount() never reached %d within the test deadline, got %d", want, tr.blockCount())
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -476,7 +476,7 @@ func directSessionXN(t *testing.T, h *directTestHarness, sessionID string) strin
 	h.server.mu.RLock()
 	defer h.server.mu.RUnlock()
 	for _, s := range h.server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			return s.XN()
 		}
 	}
@@ -514,9 +514,9 @@ func directSessionByXN(t *testing.T, h *directTestHarness, xn string) *Session {
 func directCurrentJobIDForSession(t *testing.T, h *directTestHarness, xn string) string {
 	t.Helper()
 	sess := directSessionByXN(t, h, xn)
-	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
+	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.CurrentDifficulty.Load())
 	if err != nil {
-		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.sessionID, xn, err)
+		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.SessionID, xn, err)
 	}
 	return job.ID
 }
@@ -528,9 +528,9 @@ func directCurrentJobIDForSession(t *testing.T, h *directTestHarness, xn string)
 func directCurrentJobForSession(t *testing.T, h *directTestHarness, xn string) *solo.Job {
 	t.Helper()
 	sess := directSessionByXN(t, h, xn)
-	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
+	job, err := h.jm.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.CurrentDifficulty.Load())
 	if err != nil {
-		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.sessionID, xn, err)
+		t.Fatalf("JobForSessionAtDifficulty(session %s, xn %q): %v", sess.SessionID, xn, err)
 	}
 	return job
 }
@@ -570,7 +570,7 @@ func directSessionByID(t *testing.T, h *directTestHarness, sessionID string) *Se
 	h.server.mu.RLock()
 	defer h.server.mu.RUnlock()
 	for _, s := range h.server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			return s
 		}
 	}
@@ -606,8 +606,8 @@ func TestDirectInvalidateAndRepushJobsStillPushesOnDifficultyChange(t *testing.T
 	baselineJobID := directCurrentJobIDForSession(t, h, xn)
 
 	sess := directSessionByID(t, h, sessionID)
-	newDiff := sess.currentDifficulty.Load() * 2
-	sess.currentDifficulty.Store(newDiff)
+	newDiff := sess.CurrentDifficulty.Load() * 2
+	sess.CurrentDifficulty.Store(newDiff)
 	// Keyed by the session's OWN job-cache key (never its xn -- see
 	// leaflib.NewJobCacheKey), exactly as the real vardiff retarget
 	// path does.
@@ -652,7 +652,7 @@ func TestDirectInvalidateAndRepushJobsRecordsTemplateDistributionMetrics(t *test
 	sessionID, _ := directLogin(t, h, realTariTestAddress("direct-template-dist-1"))
 
 	// A second connection that never logs in -- invalidateAndRepushJobs
-	// must skip it (sess.loggedIn.Load() == false, the FIRST continue
+	// must skip it (sess.LoggedIn.Load() == false, the FIRST continue
 	// in that function) and it must NOT be counted toward
 	// TemplateDistributionMiners.
 	serverConn2, clientConn2 := net.Pipe()
@@ -681,8 +681,8 @@ func TestDirectInvalidateAndRepushJobsRecordsTemplateDistributionMetrics(t *test
 	// own setup -- a bare call right after login is a no-op, see
 	// TestDirectInvalidateAndRepushJobsSkipsDuplicatePush).
 	sess := directSessionByID(t, h, sessionID)
-	newDiff := sess.currentDifficulty.Load() * 2
-	sess.currentDifficulty.Store(newDiff)
+	newDiff := sess.CurrentDifficulty.Load() * 2
+	sess.CurrentDifficulty.Store(newDiff)
 	// Keyed by the session's OWN job-cache key (never its xn -- see
 	// leaflib.NewJobCacheKey), exactly as the real vardiff retarget
 	// path does.
@@ -1399,7 +1399,7 @@ func TestDirectSessionSubmitDuplicateNonceIsRejected(t *testing.T) {
 
 // TestDirectSessionSubmitAgainstAnotherSessionsJobIsRejected is the
 // required real job-ownership security test: confirms leaf-direct's
-// own Session.ownJob (session.go, ported verbatim from solo's own
+// own Session.OwnJob (session.go, ported verbatim from solo's own
 // SECURITY FIX for PR #14) genuinely rejects a submit against another
 // session's job_id — session B submits against session A's job_id,
 // using session A's sessionID and a nonce prefixed with session A's

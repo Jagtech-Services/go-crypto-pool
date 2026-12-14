@@ -44,7 +44,7 @@ func TestSession_CurrentJob_CacheHitOnRepeatedGetJob_ThenInvalidatesOnRealTempla
 	}
 
 	historyLen := func() int {
-		return sess.jobs.Len()
+		return sess.Jobs.Len()
 	}
 
 	// Baseline: login itself already goes through currentJob and
@@ -278,7 +278,7 @@ func TestSession_CurrentJob_EmptyUpstreamJobIDNeverCaches(t *testing.T) {
 // TestSession_CurrentJob_ReusingCachedJobDoesNotCorruptJobLogOrLastDelivered
 // verifies (required "double-check" item from the brief) that
 // reusing the SAME cached *Job across multiple jobPayload/pushJob
-// calls to the SAME session does not corrupt Session.recordJob's
+// calls to the SAME session does not corrupt Session.RecordJob's
 // existing exists-check or lastDeliveredJobID/alreadyDelivered
 // bookkeeping from the prior PR -- re-recording/re-storing the
 // identical values must be idempotent.
@@ -291,7 +291,7 @@ func TestSession_CurrentJob_ReusingCachedJobDoesNotCorruptJobLogOrLastDelivered(
 		t.Fatal("expected a registered session after login")
 	}
 
-	job, err := sess.currentJob(sess.currentDifficulty.Load())
+	job, err := sess.currentJob(sess.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("currentJob: %v", err)
 	}
@@ -314,8 +314,8 @@ func TestSession_CurrentJob_ReusingCachedJobDoesNotCorruptJobLogOrLastDelivered(
 	// 1 across the three redundant jobPayload calls above proves the
 	// same "appears exactly once" property the original count-based
 	// assertion did.
-	historyLenAfter := sess.jobs.Len()
-	gotJob, inLog := sess.jobs.Own(job.ID)
+	historyLenAfter := sess.Jobs.Len()
+	gotJob, inLog := sess.Jobs.Own(job.ID)
 	if historyLenAfter != 1 {
 		t.Fatalf("expected job history to contain exactly 1 entry after repeated re-delivery of the same job.ID, got %d", historyLenAfter)
 	}
@@ -325,17 +325,17 @@ func TestSession_CurrentJob_ReusingCachedJobDoesNotCorruptJobLogOrLastDelivered(
 
 	// lastDeliveredJobID/lastDeliveredDifficulty: still exactly this
 	// job, and alreadyDelivered must report true for it.
-	lastID, _ := sess.lastDeliveredJobID.Load().(string)
+	lastID, _ := sess.LastDeliveredJobID.Load().(string)
 	if lastID != job.ID {
 		t.Fatalf("expected lastDeliveredJobID = %q after repeated re-delivery, got %q", job.ID, lastID)
 	}
-	if !sess.alreadyDelivered(job) {
+	if !sess.AlreadyDelivered(job) {
 		t.Fatal("expected alreadyDelivered(job) to be true after repeated re-delivery of the same cached job")
 	}
 
 	// ownJob (the real submit-time security lookup) must still find
 	// it, unaffected by the repeated re-delivery.
-	if _, ok := sess.ownJob(job.ID); !ok {
+	if _, ok := sess.OwnJob(job.ID); !ok {
 		t.Fatal("expected ownJob to still find the repeatedly-re-delivered job")
 	}
 }

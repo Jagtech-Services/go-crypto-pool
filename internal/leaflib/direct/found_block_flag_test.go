@@ -75,7 +75,7 @@ func newDirectFoundBlockRXTHarness(t *testing.T, staticDiff, networkTargetDiff u
 
 	server.mu.RLock()
 	for _, s := range server.sessions {
-		if s.sessionID == sessionID {
+		if s.SessionID == sessionID {
 			sess = s
 			break
 		}

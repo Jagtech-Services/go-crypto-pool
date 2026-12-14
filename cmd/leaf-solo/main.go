@@ -57,6 +57,7 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/cfgfile"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	monerozmq "github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/monero/zmq"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
@@ -292,7 +293,7 @@ func loadConfig() (config, error) {
 	flag.IntVar(&cfg.invalidShareDisconnectThreshold, "invalid-share-disconnect-threshold", envOrInt("LEAF_SOLO_INVALID_SHARE_DISCONNECT_THRESHOLD", 0), "consecutive-invalid-share threshold before a session is disconnected (see -invalid-share-disconnect-enabled). 0/unset uses the documented default (20). Env: LEAF_SOLO_INVALID_SHARE_DISCONNECT_THRESHOLD")
 	flag.StringVar(&cfg.algo, "algo", envOr("LEAF_SOLO_ALGO", "sha3x"), "which single mining algorithm this leaf-solo process serves: sha3x (default), c29, or rxt -- for -coin=tari only. Ignored (always ALGO_RXM/plain RandomX) when -coin=monero. Env: LEAF_SOLO_ALGO")
 	flag.StringVar(&cfg.randomXServiceURL, "randomx-service-url", envOr("LEAF_SOLO_RANDOMX_SERVICE_URL", "http://127.0.0.1:39093"), "RandomX-verification HTTP daemon address (consulted for -algo=rxt, and for -coin=monero's real RandomX/rx validation -- both share the same real randomx-service-backed RandomXValidator). Env: LEAF_SOLO_RANDOMX_SERVICE_URL")
-	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("LEAF_SOLO_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this leaf's found blocks on-chain). Left unset (the default), a per-algo default is computed instead: supportxtm-sha3x / supportxtm-c29 / supportxtm-rxt / supportxtm-rxm, based on -algo/-coin -- see resolveCoinbaseExtraTag. When set, this value is used verbatim, overriding the per-algo default. Truncated to solo.MaxCoinbaseExtraTagLen bytes if longer. Env: LEAF_SOLO_COINBASE_EXTRA_TAG")
+	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("LEAF_SOLO_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this leaf's found blocks on-chain). Left unset (the default), a per-algo default is computed instead: supportxtm-sha3x / supportxtm-c29 / supportxtm-rxt / supportxtm-rxm, based on -algo/-coin -- see resolveCoinbaseExtraTag. When set, this value is used verbatim, overriding the per-algo default. Truncated to jobs.MaxCoinbaseExtraTagLen bytes if longer. Env: LEAF_SOLO_COINBASE_EXTRA_TAG")
 
 	// LEAF_SOLO_STARTING_DIFFICULTY replaces the old, now-removed
 	// LEAF_SOLO_DIFFICULTY (which used to be THE only difficulty any
@@ -314,7 +315,7 @@ func loadConfig() (config, error) {
 	flag.DurationVar(&cfg.tipPollInterval, "tip-poll-interval", envOrDuration("LEAF_SOLO_TIP_POLL_INTERVAL", 5*time.Second), "chain-tip poll interval (forces an immediate refresh on tip movement). Env: LEAF_SOLO_TIP_POLL_INTERVAL")
 
 	// LEAF_SOLO_JOB_MAX_AGE is the SECURITY-FIX real per-job expiry
-	// threshold (see solo.JobManagerConfig.JobMaxAge's doc comment):
+	// threshold (see jobs.JobManagerConfig.JobMaxAge's doc comment):
 	// a submit against a job older than this, independent of whether
 	// InvalidateAll has run, is rejected outright. Mirrors
 	// go-tari-sha3x-solo-stratum's CleanMinerJobs default of 6
@@ -718,7 +719,7 @@ func validateCoinFlag(coin string) error {
 }
 
 // monerod-JSON-RPC-compatible daemon connection (a real
-// solo.MoneroNodeClient) rather than the Tari GRPC path --
+// jobs.MoneroNodeClient) rather than the Tari GRPC path --
 // generalizes the old isMoneroCoin (which only ever recognized the
 // literal string "monero") to every ticker registered in
 // internal/coinprofile.Registry, since every one of them is served by
@@ -891,21 +892,21 @@ func main() {
 	// deployed/reconfigured leaf-solo's actual on-chain attribution
 	// tag is directly verifiable from its own startup logs.
 	coinbaseExtraTagStr := resolveCoinbaseExtraTag(cfg)
-	coinbaseExtraTag := solo.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(cfg))
+	coinbaseExtraTag := jobs.NormalizeCoinbaseExtraTag(coinbaseExtraTagStr, defaultCoinbaseExtraTag(cfg))
 	logger.Printf("coinbase-extra tag: %q (%d bytes)", string(coinbaseExtraTag), len(coinbaseExtraTag))
 
 	// Real coin-conditional NodeClient construction: both
 	// implementations satisfy the exact same coin-agnostic
-	// solo.NodeClient interface (node.go), so everything downstream
+	// jobs.NodeClient interface (node.go), so everything downstream
 	// (JobManager, Server, session.go's handleSubmit) is unaffected by
 	// which one gets constructed here.
-	var node solo.NodeClient
+	var node jobs.NodeClient
 	if isMoneroFamilyCoin(cfg.coin) {
 		if coinTicker == "xmr" && !cfg.standalone {
 			logger.Printf("NOTE: for RXM/merge-mining revenue, -monerod-url must point at a local minotari_merge_mining_proxy listener, NOT raw monerod -- pointing at raw monerod mines Monero-only with zero Tari merge-mine revenue")
 		}
 		logger.Printf("connecting to monerod-compatible daemon (-coin=%s) at %s", cfg.coin, cfg.monerodURL)
-		moneroNode := solo.NewMoneroNodeClient(cfg.monerodURL)
+		moneroNode := jobs.NewMoneroNodeClient(cfg.monerodURL)
 		// instance ID: this leaf's own real, per-process
 		// disambiguator stamped into every coinbase's reserved
 		// region (ReservedOffset+4:+8) -- see MoneroNodeClient.
@@ -920,7 +921,7 @@ func main() {
 		node = moneroNode
 	} else {
 		logger.Printf("connecting to Tari base node GRPC at %s", cfg.nodeGRPCAddress)
-		tariNode, err := solo.NewGRPCNodeClient(cfg.nodeGRPCAddress, coinbaseExtraTag)
+		tariNode, err := jobs.NewGRPCNodeClient(cfg.nodeGRPCAddress, coinbaseExtraTag)
 		if err != nil {
 			logger.Fatalf("failed to construct Tari node client for %s: %v", cfg.nodeGRPCAddress, err)
 		}
@@ -930,7 +931,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	jobManager := solo.NewJobManager(solo.JobManagerConfig{
+	jobManager := jobs.NewJobManager(jobs.JobManagerConfig{
 		Node:          node,
 		PayoutAddress: cfg.payoutAddress,
 		Algo:          resolveAlgo(cfg),
@@ -966,7 +967,7 @@ func main() {
 	// started above), it is purely an additional, faster trigger
 	// running alongside it.
 	if isMoneroFamilyCoin(cfg.coin) && cfg.moneroZMQURL != "" {
-		zmqClient := monerozmq.NewClient(cfg.moneroZMQURL, func() { jobManager.InvalidateAll(solo.TemplateSourceLocal) }, logger)
+		zmqClient := monerozmq.NewClient(cfg.moneroZMQURL, func() { jobManager.InvalidateAll(jobs.TemplateSourceLocal) }, logger)
 		go zmqClient.Start(ctx)
 		logger.Printf("real monerod ZMQ fast-invalidation trigger enabled at %s (topic %q)", cfg.moneroZMQURL, monerozmq.TopicNewBlock)
 	} else if cfg.moneroZMQURL != "" {

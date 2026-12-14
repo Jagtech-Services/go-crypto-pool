@@ -338,7 +338,7 @@ func (h *loginParseHarness) sessionByID(sessionID string) *Session {
 	h.server.mu.RLock()
 	defer h.server.mu.RUnlock()
 	for _, sess := range h.server.sessions {
-		if sess.sessionID == sessionID {
+		if sess.SessionID == sessionID {
 			return sess
 		}
 	}
@@ -395,10 +395,10 @@ func TestLoginFixedDifficultySuffixIsHonoredAndVardiffIsSkipped(t *testing.T) {
 	if got := sess.Identity().Address; got != addr {
 		t.Errorf("session address = %q, want the STRIPPED address %q (never the raw login string)", got, addr)
 	}
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested fixed 50000", got)
 	}
-	if !sess.fixedDiff.Load() {
+	if !sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = false, want true")
 	}
 	if got := resp.Result.Job.Target; got != leaflib.DiffToTargetHex(50000) {
@@ -413,19 +413,19 @@ func TestLoginFixedDifficultySuffixIsHonoredAndVardiffIsSkipped(t *testing.T) {
 	// precisely BECAUSE no push may be produced: maybeRetarget's own
 	// pushJob would block on a reader that isn't there, so a hang here
 	// would itself be the bug being tested for.
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
-	sess.maybeRetarget()
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
+	sess.MaybeRetarget()
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Fatalf("BUG: a fixed-difficulty session was retargeted to %d; vardiff must be skipped entirely for its lifetime", got)
 	}
 
 	// Also exercise the zero-accept-history branch (legacy's 10%
 	// reduction fallback), which is the retarget path a genuinely idle
 	// fixed-difficulty miner would otherwise hit on every single tick.
-	sess.hashesAccumulated.Store(0)
-	sess.maybeRetarget()
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	sess.HashesAccumulated.Store(0)
+	sess.MaybeRetarget()
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Fatalf("BUG: a fixed-difficulty session was retargeted (idle-reduction path) to %d", got)
 	}
 }
@@ -458,10 +458,10 @@ func TestLoginFixedDifficultySuffixIsClampedByBothBounds(t *testing.T) {
 			if sess == nil {
 				t.Fatalf("login rejected: %#v", resp)
 			}
-			if got := sess.currentDifficulty.Load(); got != tc.want {
+			if got := sess.CurrentDifficulty.Load(); got != tc.want {
 				t.Errorf("session currentDifficulty = %d, want the clamped %d", got, tc.want)
 			}
-			if !sess.fixedDiff.Load() {
+			if !sess.FixedDiff.Load() {
 				t.Error("session fixedDiff = false, want true (a clamped request is still a fixed-difficulty request)")
 			}
 		})
@@ -577,17 +577,17 @@ func TestLoginNiceHashAgentGetsFixedDifficulty(t *testing.T) {
 	if sess == nil {
 		t.Fatalf("NiceHash login was rejected: %#v", resp)
 	}
-	if !sess.fixedDiff.Load() {
+	if !sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = false, want true for a NiceHash agent")
 	}
-	if got := sess.currentDifficulty.Load(); got != LegacyNiceHashDifficulty {
+	if got := sess.CurrentDifficulty.Load(); got != LegacyNiceHashDifficulty {
 		t.Errorf("session currentDifficulty = %d, want the cited NiceHash constant %d", got, LegacyNiceHashDifficulty)
 	}
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
-	sess.maybeRetarget()
-	if got := sess.currentDifficulty.Load(); got != LegacyNiceHashDifficulty {
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
+	sess.MaybeRetarget()
+	if got := sess.CurrentDifficulty.Load(); got != LegacyNiceHashDifficulty {
 		t.Fatalf("BUG: a NiceHash fixed-difficulty session was retargeted to %d", got)
 	}
 }
@@ -619,10 +619,10 @@ func TestLoginOrdinaryAddressIsByteForByteUnchanged(t *testing.T) {
 	if got := sess.Identity().PaymentID; got != "" {
 		t.Errorf("session paymentID = %q, want empty", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = true, want false for an ordinary login")
 	}
-	if got := sess.currentDifficulty.Load(); got != 1000 {
+	if got := sess.CurrentDifficulty.Load(); got != 1000 {
 		t.Errorf("session currentDifficulty = %d, want the port tier's configured 1000", got)
 	}
 	if got := resp.Result.Job.Target; got != leaflib.DiffToTargetHex(1000) {
@@ -633,16 +633,16 @@ func TestLoginOrdinaryAddressIsByteForByteUnchanged(t *testing.T) {
 	// accept-history/age setup the fixed-difficulty test above proves
 	// is ignored MUST produce a real retarget here (1000 -> 1500 per
 	// the step clamp), with a real job push.
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
-	if got := sess.currentDifficulty.Load(); got != 1500 {
+	if got := sess.CurrentDifficulty.Load(); got != 1500 {
 		t.Fatalf("currentDifficulty = %d, want 1500 -- vardiff must remain fully live for a non-fixed-difficulty session", got)
 	}
 	if want := leaflib.DiffToTargetHex(1500); push.Params.Target != want {

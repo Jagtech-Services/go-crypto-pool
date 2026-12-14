@@ -52,8 +52,8 @@ func newNoShareTimeoutTestSession(t *testing.T, cm *leaflib.ConnectionManager, c
 		t.Fatalf("cm.Accept: %v", err)
 	}
 	sess := newSession(mc, server, 1000)
-	sess.connectedAt = time.Now().Add(-connectedAgo)
-	sess.shareCount.Store(shareCount)
+	sess.ConnectedAt = time.Now().Add(-connectedAgo)
+	sess.ShareCount.Store(shareCount)
 
 	server.mu.Lock()
 	server.sessions[mc.ID()] = sess
@@ -84,7 +84,7 @@ func TestSweepNoShareSessions_DisconnectsOnlyPastTimeoutWithZeroShares(t *testin
 
 	server.sweepNoShareSessions()
 
-	if !stale.mc.IsClosed() {
+	if !stale.MC.IsClosed() {
 		t.Fatal("stale session (past timeout, shareCount==0) should have been disconnected, but was not")
 	}
 	// NOTE: not asserting on mc.CloseReason() here -- ManagedConnection.Close
@@ -95,13 +95,13 @@ func TestSweepNoShareSessions_DisconnectsOnlyPastTimeoutWithZeroShares(t *testin
 	// deterministic. IsClosed() is the reliable, race-free signal that the
 	// sweep genuinely disconnected this session via the real mc.Close(...)
 	// mechanism.
-	if staleButShared.mc.IsClosed() {
+	if staleButShared.MC.IsClosed() {
 		t.Fatal("staleButShared session (past timeout, but shareCount==1) should NOT have been disconnected")
 	}
-	if freshNoShare.mc.IsClosed() {
+	if freshNoShare.MC.IsClosed() {
 		t.Fatal("freshNoShare session (still within timeout window, shareCount==0) should NOT have been disconnected")
 	}
-	if freshShared.mc.IsClosed() {
+	if freshShared.MC.IsClosed() {
 		t.Fatal("freshShared session (still within timeout window, shareCount>0) should NOT have been disconnected")
 	}
 
@@ -130,7 +130,7 @@ func TestSweepNoShareSessions_FirstShareIsPermanentExemption(t *testing.T) {
 
 	server.sweepNoShareSessions()
 
-	if sess.mc.IsClosed() {
+	if sess.MC.IsClosed() {
 		t.Fatal("a session that has ever produced one accepted share must be permanently exempt from the no-share-timeout disconnect, but was disconnected")
 	}
 }
@@ -154,7 +154,7 @@ func TestSweepNoShareSessions_ZeroTimeoutIsFullNoOp(t *testing.T) {
 	}
 
 	server.sweepNoShareSessions()
-	if sess.mc.IsClosed() {
+	if sess.MC.IsClosed() {
 		t.Fatal("noShareTimeout<=0 must be a full no-op, but sweepNoShareSessions still disconnected a qualifying session")
 	}
 }
@@ -173,7 +173,7 @@ func TestSweepNoShareSessions_NegativeTimeoutIsFullNoOp(t *testing.T) {
 	}
 
 	server.sweepNoShareSessions()
-	if sess.mc.IsClosed() {
+	if sess.MC.IsClosed() {
 		t.Fatal("a negative noShareTimeout must be a full no-op, but sweepNoShareSessions still disconnected a qualifying session")
 	}
 }

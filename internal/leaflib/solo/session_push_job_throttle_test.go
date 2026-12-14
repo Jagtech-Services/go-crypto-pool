@@ -34,7 +34,7 @@ func TestPushFreshJobOnStaleSubmitThrottledDuringBurst(t *testing.T) {
 	// comment) -- exactly like every other pushFreshJobOnStaleSubmit
 	// test in this package.
 	fresh := forceDistinctCachedJob(t, h.testHarness, xn, freshDiff)
-	sessionByID(t, h.testHarness, sessionID).currentDifficulty.Store(freshDiff)
+	sessionByID(t, h.testHarness, sessionID).CurrentDifficulty.Store(freshDiff)
 
 	// Three stale-class (unknown job_id) rejections in a tight loop
 	// against the same session -- the exact "job-push storm" shape
@@ -117,7 +117,7 @@ func TestPushFreshJobOnStaleSubmitPushesAgainAfterWindowElapses(t *testing.T) {
 	sess.pushFreshJobOnStaleSubmitNow = func() time.Time { return time.Unix(0, fakeNowNanos.Load()) }
 
 	firstFresh := forceDistinctCachedJob(t, h.testHarness, xn, firstFreshDiff)
-	sess.currentDifficulty.Store(firstFreshDiff)
+	sess.CurrentDifficulty.Store(firstFreshDiff)
 
 	h.send(Request{ID: 2, Method: "submit", Params: mustJSON(t, SubmitRequest{
 		ID: sessionID, JobID: "0000000000000000", Nonce: xnPrefixedNonceHex(xn, 1),
@@ -146,7 +146,7 @@ func TestPushFreshJobOnStaleSubmitPushesAgainAfterWindowElapses(t *testing.T) {
 	// unrelated reason) suppress this third push.
 	fakeNowNanos.Add(int64(freshJobOnStaleSubmitMinInterval + time.Second))
 	secondFresh := forceDistinctCachedJob(t, h.testHarness, xn, secondFreshDiff)
-	sess.currentDifficulty.Store(secondFreshDiff)
+	sess.CurrentDifficulty.Store(secondFreshDiff)
 
 	h.send(Request{ID: 4, Method: "submit", Params: mustJSON(t, SubmitRequest{
 		ID: sessionID, JobID: "0000000000000000", Nonce: xnPrefixedNonceHex(xn, 3),

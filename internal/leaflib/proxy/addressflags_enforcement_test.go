@@ -92,7 +92,7 @@ func TestSessionLogin_RejectsBannedAddress(t *testing.T) {
 		t.Fatalf("expected the connection itself to still be registered (rejection is at the protocol level, not connection level), got %d sessions", h.sessionCount())
 	}
 	sess := h.onlySession()
-	if sess.loggedIn.Load() {
+	if sess.LoggedIn.Load() {
 		t.Fatal("expected loggedIn to remain false after a rejected (banned) login")
 	}
 }
@@ -152,7 +152,7 @@ func TestSessionSubmit_RejectsAddressBannedMidSession(t *testing.T) {
 // non-regression check: EnableAddressFlags being called at all must
 // not affect an address that is genuinely NOT flagged -- mirrors this
 // package's other tests' baseline login flow, just with a Cache
-// wired in (so a nil-vs-non-nil s.server.addressFlags codepath
+// wired in (so a nil-vs-non-nil s.server.AddressFlags codepath
 // difference alone can never be the reason this passes).
 func TestSessionLogin_UnbannedAddress_StillSucceeds(t *testing.T) {
 	h := newHarness(t, leaflib.VardiffConfig{RetargetInterval: time.Hour}, 0)

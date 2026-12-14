@@ -32,7 +32,7 @@ func TestSessionLogin_RejectsOversizedLoginString(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if sess.loggedIn.Load() {
+	if sess.LoggedIn.Load() {
 		t.Fatal("expected loggedIn to remain false after a rejected (oversized) login")
 	}
 	if addr := sess.Identity().Address; addr == oversized {
@@ -59,7 +59,7 @@ func TestSessionLogin_AcceptsLoginStringAtExactlyTheLimit(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if !sess.loggedIn.Load() {
+	if !sess.LoggedIn.Load() {
 		t.Fatal("expected loggedIn to be true after an accepted login at exactly the limit")
 	}
 }

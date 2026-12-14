@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/workpool"
 	"log"
 	"net"
 	"net/http"
@@ -13,9 +14,9 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/proxy/metrics"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 )
 
 // UpstreamHealth is an OPTIONAL capability a Server's real
@@ -95,6 +96,8 @@ type UpstreamSeedHashStats interface {
 // AGGREGATING pattern — many real downstream miner connections behind
 // ONE real upstream pool connection.
 type Server struct {
+	stratum.ServerCore
+
 	cm        *leaflib.ConnectionManager
 	jobs      *JobManager
 	validator ShareValidator
@@ -120,43 +123,12 @@ type Server struct {
 	// identically — same convention as leaf-solo's Server.
 	maxAddressLabels int
 
-	// statsPageMaxSessions caps how many SessionStat rows
-	// StatsHTMLHandler actually renders in its "Connected sessions"
-	// table -- NOT the same as ActiveSessions (which stays uncapped)
-	// and NOT applied inside Stats() itself (see
-	// capSessionsForDisplay's own doc comment in statsui.go).
-	// Defaults to DefaultStatsPageMaxSessions. 0/negative disables
-	// the cap entirely (render everything). Set via
-	// SetStatsPageMaxSessions.
-	statsPageMaxSessions int
-
 	// lastReconnectCount tracks the most recent UpstreamHealth.
 	// ReconnectCount() value observed at scrape time, so
 	// sessionSnapshots can Add() the real delta onto the monotonic
 	// UpstreamReconnectsTotal counter (prometheus.Counter has no
 	// Set method).
 	lastReconnectCount atomic.Uint64
-
-	// hideRemoteAddress mirrors internal/leaflib/solo/server.go's
-	// identical field exactly — see that doc comment (including its
-	// FIX_BRIEF.md finding #20 atomic.Bool rationale). Defaults to
-	// false; set via SetHideRemoteAddress.
-	hideRemoteAddress atomic.Bool
-
-	// addressFlags is nil unless EnableAddressFlags has been called --
-	// mirrors internal/leaflib/solo/server.go's/
-	// internal/leaflib/direct/server.go's identical field exactly (see
-	// that field's doc comment for the full rationale). nil means
-	// every login/submit is treated as unflagged, identical to this
-	// feature not existing at all. leaf-proxy has no backend
-	// connection of its own (same as leaf-solo -- see cmd/leaf-proxy's
-	// doc comment: it emulates an advanced mining CLIENT to an
-	// upstream pool, it does not have an upstream go-crypto-pool
-	// backend), so cmd/leaf-proxy wires this via
-	// addressflags.FileSource, mirroring cmd/leaf-solo's identical
-	// wiring exactly. Consulted by session.go's handleLogin (ban
-	// rejection) and handleSubmit (mid-session ban re-check).
-	addressFlags *addressflags.Cache
 
 	// randomxPool is the bounded, server-wide worker pool session.go's
 	// handleSubmit dispatches the real, expensive local RandomX
@@ -166,17 +138,10 @@ type Server struct {
 	// internal/leaflib/direct/server.go's identical field exactly
 	// (leaf-direct also reuses solo's exported AsyncValidationPool
 	// type directly rather than duplicating it -- see
-	// internal/leaflib/solo/asyncvalidation.go's package doc comment
+	// internal/leaflib/workpool/pool.go's package doc comment
 	// for the full production-incident rationale this class of fix
 	// addresses). Always non-nil (constructed in NewServer).
-	randomxPool *solo.AsyncValidationPool
-
-	// invalidShareGuardConfig mirrors solo.Server's own identical
-	// field exactly -- see leaflib.InvalidShareGuard's doc comment
-	// for the full DISPATCH_BRIEF.md 2026-09-10 Fix 2b rationale.
-	// Defaults to leaflib.DefaultInvalidShareGuardConfig() (enabled)
-	// in NewServer; overridable via SetInvalidShareGuardConfig.
-	invalidShareGuardConfig leaflib.InvalidShareGuardConfig
+	randomxPool *workpool.AsyncValidationPool
 
 	// poolDiffCapEnabled gates the login-time pool-target-diff cap
 	// added by commit 46a6e2c (see session.go's handleLogin doc
@@ -254,18 +219,17 @@ func NewServer(cm *leaflib.ConnectionManager, jobs *JobManager, validator ShareV
 		logger = log.Default()
 	}
 	s := &Server{
-		cm:                      cm,
-		jobs:                    jobs,
-		validator:               validator,
-		upstream:                upstream,
-		logger:                  logger,
-		vardiff:                 vardiff.Normalized(),
-		jobMaxAge:               jobMaxAge,
-		sessions:                make(map[uint64]*Session),
-		maxAddressLabels:        metrics.DefaultMaxAddressLabels,
-		statsPageMaxSessions:    DefaultStatsPageMaxSessions,
-		invalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig(),
-		poolDiffCapEnabled:      true,
+		cm:                 cm,
+		jobs:               jobs,
+		validator:          validator,
+		upstream:           upstream,
+		logger:             logger,
+		vardiff:            vardiff.Normalized(),
+		jobMaxAge:          jobMaxAge,
+		sessions:           make(map[uint64]*Session),
+		maxAddressLabels:   metrics.DefaultMaxAddressLabels,
+		ServerCore:         stratum.ServerCore{StatsPageMaxSessions: DefaultStatsPageMaxSessions, InvalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig()},
+		poolDiffCapEnabled: true,
 		// workers=0/queueSize=0 lets NewAsyncValidationPool apply its
 		// own defaults (DefaultAsyncValidationWorkers() ==
 		// runtime.NumCPU() for workers, NOT a hardcoded literal --
@@ -280,7 +244,7 @@ func NewServer(cm *leaflib.ConnectionManager, jobs *JobManager, validator ShareV
 		// via SetRandomXWorkerPoolSize (see cmd/leaf-proxy's
 		// -randomx-workers/-randomx-queue-size flags) before Serve
 		// begins.
-		randomxPool: solo.NewAsyncValidationPool(0, 0),
+		randomxPool: workpool.NewAsyncValidationPool(0, 0),
 	}
 	s.unsubscribe = jobs.Subscribe(s.repushAllSessions)
 	return s
@@ -336,22 +300,6 @@ func (s *Server) EnableMetrics(version string, maxAddressLabels int) *metrics.Me
 	return m
 }
 
-// SetHideRemoteAddress mirrors internal/leaflib/solo/server.go's
-// identical method exactly — see that doc comment.
-func (s *Server) SetHideRemoteAddress(hide bool) {
-	s.hideRemoteAddress.Store(hide)
-}
-
-// SetStatsPageMaxSessions sets the -stats-page-max-sessions/
-// LEAF_PROXY_STATS_PAGE_MAX_SESSIONS cap StatsHTMLHandler enforces on
-// its "Connected sessions" table row count -- see
-// statsPageMaxSessions's own doc comment and capSessionsForDisplay
-// in statsui.go for the full rationale. 0/negative disables the cap
-// entirely (render everything).
-func (s *Server) SetStatsPageMaxSessions(max int) {
-	s.statsPageMaxSessions = max
-}
-
 // SetDebugLogger opts this Server (and every Session it creates) into
 // verbose [DEBUG]-tagged logging -- mirrors solo.Server.SetDebugLogger
 // exactly (see that method's doc comment). nil/disabled is a complete
@@ -364,15 +312,7 @@ func (s *Server) SetDebugLogger(d *leaflib.DebugLogger) {
 // method exactly — see that method's doc comment.
 func (s *Server) SetRandomXWorkerPoolSize(workers, queueSize int) {
 	s.randomxPool.Stop()
-	s.randomxPool = solo.NewAsyncValidationPool(workers, queueSize)
-}
-
-// SetInvalidShareGuardConfig mirrors solo.Server's own identical
-// method exactly — see that method's doc comment and
-// leaflib.InvalidShareGuard's package-level doc comment.
-func (s *Server) SetInvalidShareGuardConfig(cfg leaflib.InvalidShareGuardConfig) {
-	s.invalidShareGuardConfig = cfg.Normalized()
-	s.invalidShareGuardConfig.Enabled = cfg.Enabled
+	s.randomxPool = workpool.NewAsyncValidationPool(workers, queueSize)
 }
 
 // SetPoolDiffCapEnabled toggles the login-time pool-target-diff cap
@@ -383,15 +323,6 @@ func (s *Server) SetInvalidShareGuardConfig(cfg leaflib.InvalidShareGuardConfig)
 // pool_diff_cap_enabled before Serve begins.
 func (s *Server) SetPoolDiffCapEnabled(enabled bool) {
 	s.poolDiffCapEnabled = enabled
-}
-
-// EnableAddressFlags mirrors solo.Server's/direct.Server's own
-// identical method exactly -- see that method's doc comment. cache
-// should already have had Start called on it (see cmd/leaf-proxy's
-// wiring) so it is serving a real, already-polled snapshot by the
-// time the first downstream miner connection arrives.
-func (s *Server) EnableAddressFlags(cache *addressflags.Cache) {
-	s.addressFlags = cache
 }
 
 // EnableDevFeeUpstream opts this Server into the optional
@@ -452,7 +383,7 @@ func (s *Server) countableSessions() []*Session {
 	filter := s.metricsMinSharesFilter.Load()
 	out := make([]*Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		if filter && sess.shareCount.Load() == 0 {
+		if filter && sess.ShareCount.Load() == 0 {
 			continue
 		}
 		out = append(out, sess)
@@ -594,8 +525,8 @@ func (s *Server) sessionSnapshots() []metrics.SessionSnapshot {
 		addr := sess.Identity().Address
 		out = append(out, metrics.SessionSnapshot{
 			Address:    addr,
-			RemoteIP:   metrics.RemoteIPOf(sess.mc.RemoteAddr()),
-			Difficulty: sess.currentDifficulty.Load(),
+			RemoteIP:   metrics.RemoteIPOf(sess.MC.RemoteAddr()),
+			Difficulty: sess.CurrentDifficulty.Load(),
 			Port:       sess.Port,
 		})
 	}
@@ -696,7 +627,7 @@ func resultLabel(accepted bool) string {
 // BUG FIX (Alex, live production report: "Proxy is having some job
 // staleness issues, it's disabling as soon as a new job is sent, it
 // needs to allow jobs 2-3 old, just like the -direct has to"): gated
-// by sess.alreadyDelivered(job) exactly like leaf-direct's/leaf-solo's
+// by sess.AlreadyDelivered(job) exactly like leaf-direct's/leaf-solo's
 // own invalidateAndRepushJobs already are.
 //
 // SECOND BUG FIX, one level deeper (third report of this same class of
@@ -732,18 +663,22 @@ func (s *Server) repushAllSessions() {
 	}
 	s.mu.RUnlock()
 	for _, sess := range sessions {
-		if !sess.loggedIn.Load() {
+		if !sess.LoggedIn.Load() {
 			continue
 		}
-		job, err := sess.currentJob(sess.currentDifficulty.Load())
-		if err != nil {
-			s.logger.Printf("proxy: failed to regenerate job for session %s after upstream template update: %v", sess.sessionID, err)
-			continue
+
+		// sess.pushMu covers this whole
+		// floor-check -> build -> dedup-check -> push -> record
+		// sequence, so it can never interleave with a concurrent
+		// MaybeRetarget for this SAME session -- see
+		// Session.pushMu's own doc comment (session.go) for why a
+		// bare atomic check-then-act would leave open exactly the
+		// window this feature exists to close. Per-session, so
+		// different sessions are unaffected by each other here.
+		// The upstream can invalidate work without changing height.
+		if _, err := sess.DeliverJob(context.Background(), stratum.DeliverRefresh, nil); err != nil {
+			s.logger.Printf("proxy: failed to regenerate job for session %s after upstream template update: %v", sess.SessionID, err)
 		}
-		if sess.alreadyDelivered(job) {
-			continue
-		}
-		sess.pushJob(job)
 	}
 }
 
@@ -786,13 +721,13 @@ func (s *Server) recordSubmitValidation(seconds float64) {
 // cancelled or ln is closed, stamping every session accepted on ln
 // with port.Difficulty as its starting difficulty -- mirroring
 // internal/leaflib/direct/server.go's identical Serve(ctx, ln, port
-// solo.PortConfig) signature exactly, so cmd/leaf-proxy's own
+// stratum.PortConfig) signature exactly, so cmd/leaf-proxy's own
 // multi-port-tier main() loop can be structurally identical to
-// cmd/leaf-direct's (see solo.PortConfig's doc comment for the
+// cmd/leaf-direct's (see stratum.PortConfig's doc comment for the
 // port-tier/starting-difficulty semantics this carries). handleConn
 // itself stays a bare uint64 -- only Serve takes the full PortConfig.
 // Blocks; callers typically run it in its own goroutine.
-func (s *Server) Serve(ctx context.Context, ln net.Listener, port solo.PortConfig) error {
+func (s *Server) Serve(ctx context.Context, ln net.Listener, port stratum.PortConfig) error {
 	label := portLabel(port)
 	go func() {
 		<-ctx.Done()
@@ -822,7 +757,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, port solo.PortConfi
 // non-empty. This precedence is defined exactly ONCE here; every
 // other call site (Serve below) must go through this helper rather
 // than re-deriving the same precedence independently.
-func portLabel(port solo.PortConfig) string {
+func portLabel(port stratum.PortConfig) string {
 	if port.PortDesc != "" {
 		return port.PortDesc
 	}
@@ -855,24 +790,24 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, startingDifficul
 	s.sessions[mc.ID()] = session
 	s.mu.Unlock()
 
-	s.debugLogger.Debugf("proxy: connection accepted: session=%s remote=%s starting_difficulty=%d port=%s", session.sessionID, conn.RemoteAddr(), startingDifficulty, portLabel)
+	s.debugLogger.Debugf("proxy: connection accepted: session=%s remote=%s starting_difficulty=%d port=%s", session.SessionID, conn.RemoteAddr(), startingDifficulty, portLabel)
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.sessions, mc.ID())
 		s.mu.Unlock()
-		s.debugLogger.Debugf("proxy: connection closed: session=%s remote=%s", session.sessionID, conn.RemoteAddr())
+		s.debugLogger.Debugf("proxy: connection closed: session=%s remote=%s", session.SessionID, conn.RemoteAddr())
 		_ = mc.Close("session ended")
 	}()
 
-	go session.runVardiffLoop(mc.Context())
+	go session.RunVardiffLoop(mc.Context())
 
 	session.Run(mc.Context())
 }
 
 // Shutdown unsubscribes from upstream job updates and stops this
 // Server's RandomX re-validation async worker pool (see
-// solo.AsyncValidationPool.Stop -- blocks until every in-flight
+// workpool.AsyncValidationPool.Stop -- blocks until every in-flight
 // re-validation finishes). It does not close the ConnectionManager or
 // listener — callers own those lifecycles.
 func (s *Server) Shutdown() {
@@ -930,13 +865,13 @@ type SessionStat struct {
 	// SECURITY/TRUST CAVEAT (FIX_BRIEF.md, finding #16): this value
 	// (and the aggregate Stats.TotalEstimatedHashrate/"Global
 	// hashrate" card it feeds) is driven in part by
-	// Session.hashesAccumulated, which for any LOCALLY-credited
+	// Session.HashesAccumulated, which for any LOCALLY-credited
 	// share (below the real upstream pool's own requested share
 	// difficulty — see metrics.DecisionLocalCredit) is incremented
 	// from the miner's own SELF-CLAIMED result hash with ZERO
 	// cryptographic validation. A hostile miner can inflate this
 	// number arbitrarily with fabricated claims and no real work
-	// behind them — see Session.hashesAccumulated's own doc comment
+	// behind them — see Session.HashesAccumulated's own doc comment
 	// for the full rationale. Do not treat this as an authoritative,
 	// tamper-proof measurement; an upstream_forward share (see
 	// metrics.DecisionUpstreamForward) IS real-validated, but this
@@ -1011,13 +946,14 @@ func (s *Server) Stats() Stats {
 	st.Sessions = make([]SessionStat, 0, len(sessions))
 
 	for _, sess := range sessions {
-		st.TotalShares += sess.shareCount.Load()
-		st.TotalBlocks += sess.blockCount.Load()
+		st.TotalShares += sess.ShareCount.Load()
+		st.TotalBlocks += sess.BlockCount.Load()
 
-		addr := sess.Identity().Address
-		worker := sess.Identity().Worker
-		remoteIP := metrics.RemoteIPOf(sess.mc.RemoteAddr())
-		diff := sess.currentDifficulty.Load()
+		identity := sess.Identity()
+		addr := identity.Address
+		worker := identity.Worker
+		remoteIP := metrics.RemoteIPOf(sess.MC.RemoteAddr())
+		diff := sess.CurrentDifficulty.Load()
 
 		if remoteIP != "" {
 			ipSet[remoteIP] = struct{}{}
@@ -1028,22 +964,22 @@ func (s *Server) Stats() Stats {
 		diffs = append(diffs, diff)
 
 		remoteAddr := ""
-		if sess.mc.RemoteAddr() != nil {
-			remoteAddr = sess.mc.RemoteAddr().String()
+		if sess.MC.RemoteAddr() != nil {
+			remoteAddr = sess.MC.RemoteAddr().String()
 		}
-		hashrate := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+		hashrate := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 		st.Sessions = append(st.Sessions, SessionStat{
-			SessionID:         sess.sessionID,
+			SessionID:         sess.SessionID,
 			Address:           addr,
 			Worker:            worker,
 			RemoteAddr:        remoteAddr,
 			Port:              sess.Port,
-			ConnectedAt:       sess.connectedAt,
+			ConnectedAt:       sess.ConnectedAt,
 			CurrentDifficulty: diff,
-			ShareCount:        sess.shareCount.Load(),
-			BlockCount:        sess.blockCount.Load(),
+			ShareCount:        sess.ShareCount.Load(),
+			BlockCount:        sess.BlockCount.Load(),
 			EstimatedHashrate: hashrate,
-			Relogins:          sess.loginHistory.Len(),
+			Relogins:          sess.LoginHistory.Len(),
 		})
 		st.TotalEstimatedHashrate += hashrate
 	}

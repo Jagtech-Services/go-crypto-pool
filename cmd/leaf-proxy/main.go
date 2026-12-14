@@ -70,6 +70,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	"log"
 	"net"
 	"net/http"
@@ -86,7 +87,7 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/cfgfile"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/proxy"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
 )
 
@@ -106,7 +107,7 @@ type config struct {
 	// portsRaw is -ports/LEAF_PROXY_PORTS: an optional comma-separated
 	// list of address:difficulty[:desc][:tls] port tiers, mirroring
 	// cmd/leaf-direct's identical mechanism exactly (see
-	// resolvePorts/parsePortEntry below and solo.PortConfig's doc
+	// resolvePorts/parsePortEntry below and stratum.PortConfig's doc
 	// comment). Empty (the default) falls back to
 	// listenAddress/startingDifficulty as a single implicit tier --
 	// fully backward-compatible, zero behavior change for any
@@ -167,7 +168,7 @@ type config struct {
 	// randomxQueueSize mirrors cmd/leaf-solo's own identical field
 	// exactly -- see that file's doc comment for the full rationale
 	// (DefaultAsyncValidationQueueSize's own doc comment in
-	// internal/leaflib/solo/asyncvalidation.go).
+	// internal/leaflib/workpool/pool.go).
 	randomxQueueSize int
 
 	// poolDiffCapEnabled is -pool-diff-cap-enabled/
@@ -722,12 +723,12 @@ func envOrFloat64(key string, def float64) float64 {
 // -starting-difficulty are used as a single implicit tier (plain, no
 // TLS) -- fully backward-compatible with every deployment that
 // predates this feature.
-func resolvePorts(cfg config) ([]solo.PortConfig, error) {
+func resolvePorts(cfg config) ([]stratum.PortConfig, error) {
 	if strings.TrimSpace(cfg.portsRaw) == "" {
-		return []solo.PortConfig{{Address: cfg.listenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "default"}}, nil
+		return []stratum.PortConfig{{Address: cfg.listenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "default"}}, nil
 	}
 	entries := strings.Split(cfg.portsRaw, ",")
-	ports := make([]solo.PortConfig, 0, len(entries))
+	ports := make([]stratum.PortConfig, 0, len(entries))
 	for i, raw := range entries {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -764,7 +765,7 @@ func resolvePorts(cfg config) ([]solo.PortConfig, error) {
 // entry) falls through to exactly the pre-existing logic below,
 // completely unmodified -- this is an additive fix, not a rewrite of
 // the working IPv4 path.
-func parsePortEntry(raw string) (solo.PortConfig, error) {
+func parsePortEntry(raw string) (stratum.PortConfig, error) {
 	if strings.HasPrefix(raw, "[") {
 		return parseIPv6PortEntry(raw)
 	}
@@ -784,7 +785,7 @@ func parsePortEntry(raw string) (solo.PortConfig, error) {
 	}
 
 	if len(fields) < 2 {
-		return solo.PortConfig{}, errors.New(`expected "address:difficulty", "address:difficulty:desc", or either with a trailing ":tls"`)
+		return stratum.PortConfig{}, errors.New(`expected "address:difficulty", "address:difficulty:desc", or either with a trailing ":tls"`)
 	}
 	var (
 		addressFields []string
@@ -797,21 +798,21 @@ func parsePortEntry(raw string) (solo.PortConfig, error) {
 	} else if len(fields) >= 3 {
 		difficulty, err = strconv.ParseUint(fields[len(fields)-2], 10, 64)
 		if err != nil {
-			return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+			return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 		}
 		addressFields = fields[:len(fields)-2]
 		desc = fields[len(fields)-1]
 	} else {
-		return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+		return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 	}
 	address := strings.Join(addressFields, ":")
 	if address == "" {
-		return solo.PortConfig{}, errors.New("address portion is empty")
+		return stratum.PortConfig{}, errors.New("address portion is empty")
 	}
 	if difficulty == 0 {
-		return solo.PortConfig{}, errors.New("difficulty must be > 0")
+		return stratum.PortConfig{}, errors.New("difficulty must be > 0")
 	}
-	return solo.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
+	return stratum.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
 }
 
 // parseIPv6PortEntry parses an entry whose address portion is an
@@ -824,14 +825,14 @@ func parsePortEntry(raw string) (solo.PortConfig, error) {
 // non-IPv6 path above already implements, just without an address
 // component of its own to peel off (that part is already resolved by
 // the time this function gets to it).
-func parseIPv6PortEntry(raw string) (solo.PortConfig, error) {
+func parseIPv6PortEntry(raw string) (stratum.PortConfig, error) {
 	closeIdx := strings.Index(raw, "]")
 	if closeIdx == -1 {
-		return solo.PortConfig{}, errors.New(`unterminated IPv6 literal: missing closing "]"`)
+		return stratum.PortConfig{}, errors.New(`unterminated IPv6 literal: missing closing "]"`)
 	}
 	afterBracket := raw[closeIdx+1:]
 	if !strings.HasPrefix(afterBracket, ":") {
-		return solo.PortConfig{}, errors.New(`expected ":port" immediately after IPv6 literal "]"`)
+		return stratum.PortConfig{}, errors.New(`expected ":port" immediately after IPv6 literal "]"`)
 	}
 	afterColon := afterBracket[1:]
 	portEnd := strings.IndexByte(afterColon, ':')
@@ -843,10 +844,10 @@ func parseIPv6PortEntry(raw string) (solo.PortConfig, error) {
 		tail = afterColon[portEnd:] // includes its own leading ":"
 	}
 	if portStr == "" {
-		return solo.PortConfig{}, errors.New("missing port after IPv6 literal")
+		return stratum.PortConfig{}, errors.New("missing port after IPv6 literal")
 	}
 	if _, err := strconv.ParseUint(portStr, 10, 32); err != nil {
-		return solo.PortConfig{}, fmt.Errorf("invalid port %q after IPv6 literal: %w", portStr, err)
+		return stratum.PortConfig{}, fmt.Errorf("invalid port %q after IPv6 literal: %w", portStr, err)
 	}
 	address := raw[:closeIdx+1] + ":" + portStr
 
@@ -869,20 +870,20 @@ func parseIPv6PortEntry(raw string) (solo.PortConfig, error) {
 	switch len(fields) {
 	case 1:
 		if difficulty, err = strconv.ParseUint(fields[0], 10, 64); err != nil {
-			return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+			return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 		}
 	case 2:
 		if difficulty, err = strconv.ParseUint(fields[0], 10, 64); err != nil {
-			return solo.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
+			return stratum.PortConfig{}, fmt.Errorf("invalid difficulty: %w", err)
 		}
 		desc = fields[1]
 	default:
-		return solo.PortConfig{}, errors.New(`expected "[addr]:port:difficulty", "[addr]:port:difficulty:desc", or either with a trailing ":tls"`)
+		return stratum.PortConfig{}, errors.New(`expected "[addr]:port:difficulty", "[addr]:port:difficulty:desc", or either with a trailing ":tls"`)
 	}
 	if difficulty == 0 {
-		return solo.PortConfig{}, errors.New("difficulty must be > 0")
+		return stratum.PortConfig{}, errors.New("difficulty must be > 0")
 	}
-	return solo.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
+	return stratum.PortConfig{Address: address, Difficulty: difficulty, PortDesc: desc, TLS: tlsEnabled}, nil
 }
 
 // setupDevFee wires cmd/leaf-proxy's optional dev-fee mechanism
@@ -1071,7 +1072,7 @@ func main() {
 	// construction already applies this), not a hardcoded literal 8;
 	// an operator who wants a different fixed count can still get one
 	// via -randomx-workers. Queue size DEFAULTS to
-	// solo.DefaultAsyncValidationQueueSize(workers) (max(256,
+	// workpool.DefaultAsyncValidationQueueSize(workers) (max(256,
 	// workers*16)) -- scales with the pool's own real worker count
 	// instead of the old flat 256 literal; an operator who wants a
 	// different fixed queue size can still get one via
@@ -1267,7 +1268,7 @@ func main() {
 	// pre-existing behavior for every deployment that doesn't use
 	// -ports.
 	if !portsExplicitlySet && cfg.tlsListenAddress != "" {
-		ports = append(ports, solo.PortConfig{Address: cfg.tlsListenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "tls", TLS: true})
+		ports = append(ports, stratum.PortConfig{Address: cfg.tlsListenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "tls", TLS: true})
 	}
 
 	for _, p := range ports {
@@ -1324,7 +1325,7 @@ func main() {
 	var wg sync.WaitGroup
 	for i, ln := range listeners {
 		wg.Add(1)
-		go func(ln net.Listener, port solo.PortConfig) {
+		go func(ln net.Listener, port stratum.PortConfig) {
 			defer wg.Done()
 			errCh <- server.Serve(ctx, ln, port)
 		}(ln, ports[i])

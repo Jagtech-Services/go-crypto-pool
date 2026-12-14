@@ -314,13 +314,13 @@ func TestLoginXNPProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *testing.
 	}
 	// The operator's requested value IS the starting difficulty --
 	// only the permanent pin is withheld.
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000 as the STARTING difficulty", got)
 	}
 	if got := resp.Result.Job.Target; got != leaflib.DiffToTargetHex(50000) {
 		t.Errorf("login job target = %q, want %q (difficulty 50000)", got, leaflib.DiffToTargetHex(50000))
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: an XNP-proxy session was permanently pinned by its login-time +diff suffix -- legacy's proxyAddressList clause exists precisely so an aggregating proxy keeps getting retargeted")
 	}
 
@@ -336,16 +336,16 @@ func TestLoginXNPProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *testing.
 	// clamp (50000*1.5 = 75000) at all, unlike the pre-this-brief
 	// 30s-target-time math this test used to assert (199980, clamped
 	// to 75000).
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
-	if got := sess.currentDifficulty.Load(); got != 66660 {
+	if got := sess.CurrentDifficulty.Load(); got != 66660 {
 		t.Fatalf("currentDifficulty = %d, want 66660 (10s forced target time) -- vardiff must remain fully live for an XNP-proxy session", got)
 	}
 	if want := leaflib.DiffToTargetHex(66660); push.Params.Target != want {
@@ -370,10 +370,10 @@ func TestLoginXNPProxyExemptionIsAlgoAgnostic(t *testing.T) {
 	if sess == nil {
 		t.Fatalf("XNP-proxy RXM login with a +fixed-difficulty suffix was rejected: %#v", resp)
 	}
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: an XNP-proxy RXM session was permanently pinned by its login-time +diff suffix")
 	}
 }
@@ -405,13 +405,13 @@ func TestLoginGenericProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *test
 	}
 	// The operator's requested value IS the starting difficulty --
 	// only the permanent pin is withheld.
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000 as the STARTING difficulty", got)
 	}
 	if got := resp.Result.Job.Target; got != leaflib.DiffToTargetHex(50000) {
 		t.Errorf("login job target = %q, want %q (difficulty 50000)", got, leaflib.DiffToTargetHex(50000))
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: a generic-proxy-claiming session was permanently pinned by its login-time +diff suffix -- the generic carve-out exists precisely so it keeps getting retargeted, same as XNP")
 	}
 
@@ -422,16 +422,16 @@ func TestLoginGenericProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *test
 	// proxyForcedTargetTimeSeconds (10) too):
 	// (600000/90)*10 = 66660, which does not hit the 1.5x step-limit
 	// clamp (50000*1.5 = 75000).
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
-	if got := sess.currentDifficulty.Load(); got != 66660 {
+	if got := sess.CurrentDifficulty.Load(); got != 66660 {
 		t.Fatalf("currentDifficulty = %d, want 66660 (10s forced target time) -- vardiff must remain fully live for a generic-proxy-claiming session", got)
 	}
 	if want := leaflib.DiffToTargetHex(66660); push.Params.Target != want {
@@ -478,24 +478,24 @@ func TestLoginOrdinaryMinerFixedDiffSuffixIsStillPermanentlyPinned(t *testing.T)
 			if sess == nil {
 				t.Fatalf("login with a +fixed-difficulty suffix was rejected: %#v", resp)
 			}
-			if !sess.fixedDiff.Load() {
+			if !sess.FixedDiff.Load() {
 				t.Fatalf("BUG (regression): a NON-XNP session's +diff request lost its permanent fixed-diff pin; agent %q must not be treated as an XNP proxy", agent)
 			}
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Errorf("session currentDifficulty = %d, want the requested fixed 50000", got)
 			}
 
 			// Safe synchronously precisely BECAUSE no push may be
 			// produced -- a hang here would itself be the bug.
-			sess.connectedAt = time.Now().Add(-90 * time.Second)
-			sess.hashesAccumulated.Store(600_000)
-			sess.maybeRetarget()
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+			sess.HashesAccumulated.Store(600_000)
+			sess.MaybeRetarget()
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Fatalf("BUG (regression): a NON-XNP fixed-difficulty session was retargeted to %d", got)
 			}
-			sess.hashesAccumulated.Store(0)
-			sess.maybeRetarget()
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			sess.HashesAccumulated.Store(0)
+			sess.MaybeRetarget()
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Fatalf("BUG (regression): a NON-XNP fixed-difficulty session was retargeted (idle-reduction path) to %d", got)
 			}
 		})
@@ -537,10 +537,10 @@ func TestLoginWrongCaseXNPAgentIsUnpinnedByXNPCarveOutDirectly(t *testing.T) {
 	if sess == nil {
 		t.Fatalf("login with a +fixed-difficulty suffix was rejected: %#v", resp)
 	}
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000 as the STARTING difficulty", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: a wrong-case XNP agent (now matched directly by IsXNPProxyAgent) must be unpinned via XNPProxyExemptFromFixedDiffPin, not left permanently pinned")
 	}
 }
@@ -568,17 +568,17 @@ func TestLoginNiceHashXNPAgentIsStillPermanentlyPinned(t *testing.T) {
 	if sess == nil {
 		t.Fatalf("login was rejected: %#v", resp)
 	}
-	if !sess.fixedDiff.Load() {
+	if !sess.FixedDiff.Load() {
 		t.Fatal("BUG: a NiceHash-assigned fixed difficulty lost its pin -- the XNP exemption must cover the login-string +diff suffix path ONLY")
 	}
-	if got := sess.currentDifficulty.Load(); got != LegacyNiceHashDifficulty {
+	if got := sess.CurrentDifficulty.Load(); got != LegacyNiceHashDifficulty {
 		t.Errorf("session currentDifficulty = %d, want the cited NiceHash constant %d", got, LegacyNiceHashDifficulty)
 	}
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
-	sess.maybeRetarget()
-	if got := sess.currentDifficulty.Load(); got != LegacyNiceHashDifficulty {
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
+	sess.MaybeRetarget()
+	if got := sess.CurrentDifficulty.Load(); got != LegacyNiceHashDifficulty {
 		t.Fatalf("BUG: a NiceHash fixed-difficulty session was retargeted to %d", got)
 	}
 }

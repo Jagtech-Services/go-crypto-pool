@@ -49,9 +49,8 @@ func TestEndToEnd_DownstreamWireBlobNeverExceedsXMRigMaxBlobSize(t *testing.T) {
 				t.Fatalf("NextJob: %v", err)
 			}
 
-			sess := &Session{
-				jobs: leaflib.NewJobHistory[*Job](defaultProxySessionJobHistorySize),
-			}
+			sess := &Session{}
+			sess.Jobs = leaflib.NewJobHistory[*Job](defaultProxySessionJobHistorySize)
 			payload := sess.jobPayload(job)
 
 			decoded, err := hex.DecodeString(payload.Blob)

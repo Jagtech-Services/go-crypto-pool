@@ -142,7 +142,7 @@ func addSyntheticLoggedInSession(t *testing.T, cm *leaflib.ConnectionManager, ct
 	_ = clientConn.Close()
 
 	sess := newSession(mc, server, difficulty)
-	sess.loggedIn.Store(true)
+	sess.LoggedIn.Store(true)
 
 	server.mu.Lock()
 	server.sessions[mc.ID()] = sess
@@ -205,9 +205,9 @@ func TestServerInvalidateAndRepushJobs_ParallelizesPerSessionFanoutAndRecordsMet
 	// alreadyDelivered is false for all of them -- every one must
 	// have actually been pushed.
 	for _, sess := range sessions {
-		lastID, _ := sess.lastDeliveredJobID.Load().(string)
+		lastID, _ := sess.LastDeliveredJobID.Load().(string)
 		if lastID == "" {
-			t.Fatalf("session %s (job_key %s) was never delivered a job by invalidateAndRepushJobs", sess.sessionID, sess.JobKey())
+			t.Fatalf("session %s (job_key %s) was never delivered a job by invalidateAndRepushJobs", sess.SessionID, sess.JobKey())
 		}
 	}
 

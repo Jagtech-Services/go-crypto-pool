@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
@@ -16,8 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jagtech-Services/go-xmr-lib/support"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -61,7 +64,7 @@ const minReservedOffsetHeadroom = 12
 // has already happened once historically for Monero mainnet/testnet).
 //
 // This implementation therefore ALWAYS walks the three real varints
-// itself (parseMoneroBlockHeaderNonceOffset, below) on every single
+// itself (ParseMoneroBlockHeaderNonceOffset, below) on every single
 // call, for whatever blockhashing_blob is in hand at that moment — it
 // never caches or assumes a stable offset across calls, jobs, or chain
 // heights.
@@ -84,35 +87,8 @@ type MoneroNodeClient struct {
 	// hook" nil-is-safe convention.
 	reservationUnavailableCounter prometheus.Counter
 
-	// instanceID is this leaf process's own real per-instance
-	// disambiguator, stamped into every template this client ever
-	// hands back (see stampInstanceID below) at
-	// ReservedOffset+4:ReservedOffset+8 -- the EXACT reserved-region
-	// sub-offset the real, live legacy nodejs-pool-sxmr reference
-	// (lib/coins/xmr.js, `instanceId.copy(this.buffer,
-	// this.reserveOffset + 4, 0, 4)`) uses for the identical purpose:
-	// so that multiple pool-server entities (or, in this codebase,
-	// multiple leaf-direct/leaf-solo processes sharing one relayed
-	// template via TemplateBytesForRelay/JobFromTemplateBytes) never
-	// serve byte-identical coinbases to their own downstream
-	// sessions.
-	//
-	// DELIBERATELY FIXED FOR THE WHOLE PROCESS LIFETIME -- NOT
-	// rotated periodically. Legacy nodejs-pool-sxmr rotates its own
-	// instanceId every 100 blocks; that rotation was a
-	// legacy-cluster-specific detail (multiple worker processes
-	// sharing one Redis-backed pool state, needing to periodically
-	// re-randomize to avoid a different class of collision across
-	// its own worker pool). A single Go process here has no such
-	// multi-worker-sharing concern: this instanceID's only job is to
-	// distinguish THIS process's own served coinbases from every
-	// OTHER leaf process's, for as long as this process is running.
-	// Keeping it fixed for the process's whole lifetime is simpler,
-	// sufficient for that purpose, and easier to reason about/log
-	// (see NewMoneroNodeClient and the cmd/leaf-direct, cmd/leaf-solo
-	// startup log lines) than reimplementing legacy's rotation
-	// scheme would be -- this is an intentional design choice, not
-	// an oversight.
+	// instanceID distinguishes leaves that serve the same template. Each
+	// client stamps its four bytes at reservedOffset+4 for its lifetime.
 	instanceID [4]byte
 }
 
@@ -154,22 +130,8 @@ func (c *MoneroNodeClient) InstanceID() [4]byte {
 	return c.instanceID
 }
 
-// NewMoneroNodeClient returns a MoneroNodeClient talking to the real
-// monerod JSON-RPC endpoint at baseURL (e.g. "http://148.163.90.157:28081"
-// — no trailing slash or "/json_rpc" suffix required, this type appends
-// it itself).
-//
-// Draws a real, fresh 4-byte instanceID via crypto/rand.Read, once,
-// right here -- see that field's doc comment for the full rationale
-// (mirrors legacy nodejs-pool-sxmr's own crypto.randomBytes(4)
-// instanceId shape, fixed for this process's whole lifetime rather
-// than legacy's periodic rotation). A crypto/rand.Read failure here is
-// effectively unrecoverable (the OS's CSPRNG is unavailable) -- panic
-// rather than silently falling back to a predictable/zero instanceID,
-// which would defeat this field's entire purpose. This mirrors this
-// same package's existing coinbaseExtraRandomSuffix precedent
-// (node.go) for the identical "crypto/rand failure is unrecoverable,
-// panic rather than degrade silently" call.
+// NewMoneroNodeClient assigns a random instance ID and connects to
+// monerod at baseURL. The client appends /json_rpc when making a call.
 func NewMoneroNodeClient(baseURL string) *MoneroNodeClient {
 	c := &MoneroNodeClient{
 		baseURL: bytesTrimSuffix(baseURL, "/"),
@@ -305,9 +267,7 @@ func (c *MoneroNodeClient) call(ctx context.Context, method string, params any, 
 	return nil
 }
 
-// moneroGetBlockTemplateResult is monerod's real get_block_template
-// result shape (confirmed via a real live call against
-// 148.163.90.157:28081 this session — see monero_node_test.go).
+// moneroGetBlockTemplateResult describes monerod's get_block_template result.
 type moneroGetBlockTemplateResult struct {
 	BlockHashingBlob  string `json:"blockhashing_blob"`
 	BlockTemplateBlob string `json:"blocktemplate_blob"`
@@ -326,69 +286,10 @@ type moneroGetInfoResult struct {
 	Height uint64 `json:"height"`
 }
 
-// stampInstanceID is the ONE shared, unexported implementation both
-// GetBlockTemplate (local fetch) and JobFromTemplateBytes
-// (relay-adopted) call to write this client's OWN c.instanceID into
-// the reserved region of a template it is about to hand back to a
-// caller -- see MoneroNodeClient.instanceID's doc comment for the
-// full production-bug rationale (multiple pool entities/leaves
-// sharing one wallet address, or one leaf adopting another's relayed
-// template, must never serve byte-identical coinbases).
-//
-// Mirrors the real, confirmed legacy nodejs-pool-sxmr layout EXACTLY:
-// reservedOffset+4 (4 bytes) is instanceId's own slot within the
-// broader |+0 minerNonce/extraNonce|+4 instanceId|+8 clientPoolNonce|
-// +12 clientNonce| reserved-region layout (lib/coins/xmr.js) -- this
-// package's own minReservedOffsetHeadroom (12) already exists
-// specifically to cover that same full layout (client_nonce_offset =
-// ReservedOffset+12 is the binding XNP-proxy constraint -- see that
-// const's doc comment), so no new headroom constant is needed here.
-//
-// Always writes into templateBlob's own reserved region (bounds-
-// checked below). ADDITIONALLY writes the identical bytes into
-// hashingBlob too, IF AND ONLY IF the 4-byte stamp window
-// (reservedOffset+4:reservedOffset+8) falls entirely within the
-// shared header prefix both GetBlockTemplate and JobFromTemplateBytes
-// already verify byte-for-byte equal
-// (hashingBlob[:nonceOffset] == templateBlob[:nonceOffset]) -- this is
-// required to keep that SAME equality check holding after this
-// stamp, per this task's own explicit instruction (see this package's
-// dispatch brief, section 3): "if stamping into that shared-prefix
-// region would now make hashingBlob and templateBlob diverge ...
-// stamp into BOTH blobs identically so the existing equality check
-// still holds."
-//
-// REAL PRODUCTION DATA (this is the offset relationship confirmed and
-// verified live against 148.163.90.157:28081 testnet, height 3097257,
-// as part of this fix): reservedOffset=131, nonceOffset=39,
-// len(blockhashing_blob)=76 -- i.e. reservedOffset+4=135 is both AFTER
-// nonceOffset (39) and past the END of hashingBlob entirely (76). This
-// is expected from Monero's own real block serialization, not a fluke
-// of that one call: blockhashing_blob is a short, fixed-shape derived
-// blob (header + merkle_root + tx-count varint, ~76-78 bytes) that
-// never contains the coinbase transaction's own tx_extra bytes at
-// all, whereas the reserved region lives INSIDE the coinbase tx
-// (which blocktemplate_blob's real block serialization places
-// immediately AFTER the header, i.e. always past nonceOffset+4 in
-// genuine daemon responses). So in real production traffic, this
-// function stamps templateBlob ONLY, and the hashingBlob branch below
-// is simply never taken.
-//
-// It IS taken, however, for this package's own existing small,
-// synthetic test fixtures (e.g. realFixtureBlobHex,
-// monero_node_test.go/monero_node_relay_test.go), which reuse one
-// short byte-identical blob as BOTH hashingBlob and templateBlob with
-// small hand-picked reservedOffset values that legitimately DO fall
-// before nonceOffset -- exercising this exact "stamp both" branch is
-// why that check exists at all, rather than being unreachable
-// dead code.
-//
-// Returns reservationUsable=false (and writes nothing to either blob)
-// under the EXACT SAME condition GetBlockTemplate's own pre-existing
-// XNP-proxy-reservation bounds check used (reservedOffset within
-// [0, len(templateBlob)-minReservedOffsetHeadroom]) -- this function
-// is now the single, canonical place that check lives; callers no
-// longer duplicate it.
+// stampInstanceID reserves bytes 4 through 7 after the session extraNonce.
+// Stamp both copies if that window falls inside the common header prefix.
+// The reservation normally lies in the coinbase, outside the hashing blob.
+// Leave both blobs unchanged if the reservation is too short.
 func (c *MoneroNodeClient) stampInstanceID(hashingBlob, templateBlob []byte, reservedOffset, nonceOffset int) (reservationUsable bool) {
 	reservationUsable = reservedOffset >= 0 && reservedOffset+minReservedOffsetHeadroom <= len(templateBlob)
 	if !reservationUsable {
@@ -413,7 +314,7 @@ func (c *MoneroNodeClient) stampInstanceID(hashingBlob, templateBlob []byte, res
 // produces monerod-shaped (get_block_template/submit_block) block
 // templates.
 func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress string, algo poolpb.Algo) (*Job, error) {
-	if !IsMoneroFamilyAlgo(algo) {
+	if !stratum.IsMoneroFamilyAlgo(algo) {
 		return nil, fmt.Errorf("solo: MoneroNodeClient does not support fetching block templates for algo %v (only ALGO_RXM or a registered monerod-compatible coin algo is supported)", algo)
 	}
 	if payoutAddress == "" {
@@ -423,25 +324,8 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 	var result moneroGetBlockTemplateResult
 	err := c.call(ctx, "get_block_template", map[string]any{
 		"wallet_address": payoutAddress,
-		// reserve_size mirrors the real reference miners' typical
-		// reservation for pool extranonce insertion into the
-		// coinbase tx (see node.go's NodeClient doc comment —
-		// reserved_offset is a SEPARATE concept from the nonce
-		// offset this file parses for). This leaf DOES now use the
-		// reservation for XNP-proxy-detected sessions: the parsed
-		// result.ReservedOffset below is threaded onto both
-		// moneroTemplateData and Job.ReservedOffset so session.go's
-		// jobPayload can surface reserved_offset/client_nonce_offset/
-		// client_pool_offset on the wire for a login whose agent
-		// string identifies it as an xmr-node-proxy-class multi-tier
-		// proxy client (see the real nodejs-pool-sxmr reference,
-		// lib/pool.js ~211-231/478-548 and lib/coins/xmr.js ~137-152)
-		// — an ordinary xmrig-class miner never sees these fields
-		// (see protocol.go's JobPayload doc comment). Reserving space
-		// unconditionally (regardless of whether any given session
-		// turns out to be XNP-proxy-detected) also keeps the
-		// template's own coinbase shape stable, which was this
-		// field's original rationale before that use existed.
+		// Keep the coinbase shape stable across ordinary miners and XNP
+		// proxies, which also need space for pool and worker nonces.
 		"reserve_size": 60,
 	}, &result)
 	if err != nil {
@@ -470,7 +354,7 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 
 	// Real, per-call varint parse — never assumed/cached. See this
 	// file's package doc comment.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(hashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(hashingBlob)
 	if err != nil {
 		return nil, fmt.Errorf("solo: monero: parsing nonce offset from blockhashing_blob: %w", err)
 	}
@@ -528,7 +412,7 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 	// job_id must be a purely random, opaque wire token -- NEVER
 	// derived from prevHash/height/any template content (see this
 	// package's former moneroJobID, removed as part of the real
-	// production bugfix documented on newRandomHexID's call sites
+	// production bugfix documented on leaflib.NewRandomHexID's call sites
 	// throughout this codebase). The concrete bug this closes: at an
 	// UNMOVED tip, refreshLoop's periodic InvalidateAll (job.go)
 	// forces a brand new GetBlockTemplate call whose PrevHash/Height
@@ -548,7 +432,7 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 	// periodic reject bursts at job rotation. A purely random ID has
 	// no such collision risk: two calls with byte-identical
 	// prevHash/height now always mint two byte-distinct job IDs.
-	id, err := newRandomHexID()
+	id, err := leaflib.NewRandomHexID()
 	if err != nil {
 		return nil, fmt.Errorf("solo: monero: generating random job id: %w", err)
 	}
@@ -560,7 +444,7 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 		Header:                  hashingBlob,
 		BlockHash:               prevHash,
 		NetworkTargetDifficulty: result.Difficulty,
-		TemplateData: &moneroTemplateData{
+		TemplateData: &MoneroTemplateData{
 			HashingBlob:    hashingBlob,
 			TemplateBlob:   templateBlob,
 			NonceOffset:    nonceOffset,
@@ -578,13 +462,13 @@ func (c *MoneroNodeClient) GetBlockTemplate(ctx context.Context, payoutAddress s
 	return job, nil
 }
 
-// moneroTemplateData is MoneroNodeClient's own coin-specific
+// MoneroTemplateData is MoneroNodeClient's own coin-specific
 // Job.TemplateData payload (analogous to Tari's
 // *tari_generated.GetNewBlockResult) — only this file's own
 // BuildCandidateBlock/SubmitBlock ever type-assert it back out of a
 // *Job, matching NodeClient's documented "opaque outside the owning
 // implementation" contract (node.go).
-type moneroTemplateData struct {
+type MoneroTemplateData struct {
 	HashingBlob  []byte
 	TemplateBlob []byte
 	NonceOffset  int
@@ -620,69 +504,52 @@ func (c *MoneroNodeClient) GetTipInfo(ctx context.Context) (uint64, error) {
 	return result.Height, nil
 }
 
-// MoneroCandidate is this file's own opaque candidate-block payload —
-// what BuildCandidateBlock returns as its `candidate any` value for
-// ALGO_RXM, and the ONLY shape SubmitBlock/SubmitBlockWithID/
-// SubmitBlockAuxChains (below) ever accept back (see NodeClient.
-// BuildCandidateBlock's own doc comment: "candidate is opaque to every
-// caller outside this SAME NodeClient implementation").
-//
-// CORRECTION (this repo's git history has the full story): an earlier
-// version of this fix widened this struct to carry a locally-computed
-// BlockHash field alongside TemplateBlob, on the theory that computing
-// Monero's real block ID entirely locally (Keccak-256 over a
-// length-prefixed blockhashing_blob) would avoid a real, live-confirmed
-// race between a post-submit get_block_header_by_height call and the
-// daemon's own tip advancement. That local computation was CONFIRMED
-// WRONG by live testing against the real testnet daemon (the computed
-// hash did not match get_block_header_by_height's own reported hash
-// for the same height, for three independently-computed candidates) —
-// removed entirely. The REAL fix needs no local computation and no
-// second RPC call at all: monerod's own submit_block JSON-RPC response
-// has included a top-level "block_id" field directly since
-// monero-project/monero commit e8cac61f4b9a662cbc1b00e46d1f9a3dd991c5f0
-// ("core_rpc_server: return ID of submitted block", released in
-// v0.18.0.0+246) — see moneroSubmitBlockAuxResult.BlockID and
-// SubmitBlockWithID/SubmitBlockAuxChains below, which read it straight
-// off the SAME response that already accepted the block.
+// MoneroCandidate holds the exact bytes submitted to the daemon.
 type MoneroCandidate struct {
-	// TemplateBlob is the real, nonce-patched blocktemplate_blob bytes
-	// this candidate's SubmitBlock/SubmitBlockWithID/
-	// SubmitBlockAuxChains actually submits to the daemon.
 	TemplateBlob []byte
 }
 
-// BuildCandidateBlock implements NodeClient. It re-parses the real
-// nonce offset for job's OWN blockhashing_blob (not reusing any offset
-// value cached elsewhere), patches nonce into a COPY of the real
-// blocktemplate_blob bytes at that offset, and computes the real
-// Monero difficulty of proof.ResultHex (the miner's claimed RandomX
-// hash — trusted here exactly as RXT's own BuildCandidateBlock trusts
-// it; session.go's handleSubmit only calls this after
-// validator.RandomXValidator has already confirmed that claimed hash is
-// what the real daemon/RandomX computation actually produced for this
-// job's blob+seed).
-//
-// This method does NOT compute (and MoneroCandidate does not carry) a
-// block hash/ID at all — see MoneroCandidate's own doc comment for
-// why: an earlier version of this fix tried to derive the real Monero
-// block ID entirely locally here, and that derivation was confirmed
-// WRONG by live testing. The real, canonical block ID is instead read
-// straight off submit_block's own JSON-RPC response ("block_id",
-// confirmed present on every real monerod v0.18.0.0+246+ acceptance)
-// by SubmitBlockWithID/SubmitBlockAuxChains below, once this candidate
-// is actually submitted.
+// ComputeMoneroBlockID identifies the final candidate even if a compatible
+// daemon acknowledges the submission without returning a block ID.
+func ComputeMoneroBlockID(candidate *MoneroCandidate) (string, error) {
+	if candidate == nil || len(candidate.TemplateBlob) == 0 {
+		return "", fmt.Errorf("jobs: empty Monero candidate")
+	}
+	return moneroBlockID(candidate.TemplateBlob)
+}
+
+func moneroBlockID(raw []byte) (id string, err error) {
+	// The upstream parser can panic on truncated templates. Return a normal
+	// derivation error so callers can still submit and reconcile the block.
+	defer func() {
+		if recover() != nil {
+			id, err = "", fmt.Errorf("jobs: malformed Monero candidate")
+		}
+	}()
+	block, err := support.ParseBlockFromTemplateBlob(hex.EncodeToString(raw))
+	if err != nil {
+		return "", fmt.Errorf("jobs: parse Monero candidate: %w", err)
+	}
+	hash, err := support.GetBlockID(block)
+	if err != nil {
+		return "", fmt.Errorf("jobs: compute Monero block ID: %w", err)
+	}
+	return hex.EncodeToString(hash[:]), nil
+}
+
+// BuildCandidateBlock re-parses the header and stamps the same nonce
+// fields as the hashing blob that was checked during share validation.
 func (c *MoneroNodeClient) BuildCandidateBlock(job *Job, nonce uint64, proof SubmitProof) (uint64, any, error) {
-	data, ok := job.TemplateData.(*moneroTemplateData)
+	data, ok := job.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
-		return 0, nil, fmt.Errorf("solo: monero: job.TemplateData does not hold a real *moneroTemplateData (algo %v)", job.Algo)
+		return 0, nil, fmt.Errorf("solo: monero: job.TemplateData does not hold a real *MoneroTemplateData (algo %v)", job.Algo)
 	}
 
 	// Real, per-call re-derivation — see this file's package doc
 	// comment: never trust a cached/previously-computed offset, even
 	// one computed moments ago for this SAME job's own blob, since
 	// the whole point of this file is to never assume stability.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(data.HashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(data.HashingBlob)
 	if err != nil {
 		return 0, nil, fmt.Errorf("solo: monero: re-parsing nonce offset for candidate construction: %w", err)
 	}
@@ -707,30 +574,30 @@ func (c *MoneroNodeClient) BuildCandidateBlock(job *Job, nonce uint64, proof Sub
 	var nonceBuf [4]byte
 	binary.LittleEndian.PutUint32(nonceBuf[:], uint32(nonce))
 
-	candidate := make([]byte, len(data.TemplateBlob))
-	copy(candidate, data.TemplateBlob)
+	var candidate []byte
+	if proof.WorkerNonce != nil && proof.PoolNonce != nil {
+		candidate, err = patchMoneroXNPReservedOffsets(data.TemplateBlob, data.ReservedOffset, *proof.WorkerNonce, *proof.PoolNonce)
+		if err != nil {
+			return 0, nil, fmt.Errorf("jobs: stamp XNP candidate: %w", err)
+		}
+	} else {
+		candidate = bytes.Clone(data.TemplateBlob)
+	}
 	copy(candidate[nonceOffset:nonceOffset+4], nonceBuf[:])
 
 	hashBytes, err := hex.DecodeString(proof.ResultHex)
 	if err != nil {
 		return 0, nil, fmt.Errorf("solo: monero: claimed result hash is not valid hex: %w", err)
 	}
-	diff, err := moneroDifficultyFromHash(hashBytes)
+	diff, err := MoneroDifficultyFromHash(hashBytes)
 	if err != nil {
 		return 0, nil, err
 	}
 	return diff, &MoneroCandidate{TemplateBlob: candidate}, nil
 }
 
-// SubmitBlock implements NodeClient via a real monerod submit_block
-// call. candidate must be the *MoneroCandidate produced by this SAME
-// implementation's own BuildCandidateBlock. This satisfies the
-// coin-agnostic NodeClient interface's error-only contract; callers
-// that need the real, daemon-reported block_id (leaf-direct/leaf-solo's
-// own ALGO_RXM block-find handling) should instead call
-// SubmitBlockWithID or SubmitBlockAuxChains (below), both of which
-// perform the exact SAME real submit_block call and additionally
-// surface that ID.
+// SubmitBlock submits a MoneroCandidate. SubmitBlockWithID and
+// SubmitBlockAuxChains also return IDs supplied by the daemon.
 func (c *MoneroNodeClient) SubmitBlock(ctx context.Context, candidate any) error {
 	_, _, err := c.submitBlockDecoded(ctx, candidate)
 	return err
@@ -750,7 +617,7 @@ func (c *MoneroNodeClient) SubmitBlock(ctx context.Context, candidate any) error
 // Deliberately NOT included: NonceOffset and any pre-computed
 // "reservation usable" bool. Both are re-derived independently by
 // JobFromTemplateBytes from the deserialized HashingBlob/TemplateBlob
-// bytes themselves (parseMoneroBlockHeaderNonceOffset + the same
+// bytes themselves (ParseMoneroBlockHeaderNonceOffset + the same
 // ReservedOffset+minReservedOffsetHeadroom bounds check
 // GetBlockTemplate performs) rather than trusted verbatim from the
 // sender -- matching this file's own "never assume stability, always
@@ -786,7 +653,7 @@ type moneroRelayTemplateWire struct {
 // itself produces (see that method above -- this deliberately never
 // duplicates its bounds-checking logic with different rules):
 //   - nonceOffset is re-parsed from the deserialized HashingBlob via
-//     parseMoneroBlockHeaderNonceOffset, never trusted from the wire.
+//     ParseMoneroBlockHeaderNonceOffset, never trusted from the wire.
 //   - The real header-prefix-match bounds check
 //     (HashingBlob[:nonceOffset] == TemplateBlob[:nonceOffset], and
 //     nonceOffset+4 fitting both blobs) is re-run against the
@@ -799,16 +666,16 @@ type moneroRelayTemplateWire struct {
 //     ReservedOffset+minReservedOffsetHeadroom against the
 //     deserialized TemplateBlob's own real length, never trusted
 //     verbatim from the sender.
-//   - id is a freshly minted newRandomHexID() -- NEVER derived from
+//   - id is a freshly minted leaflib.NewRandomHexID() -- NEVER derived from
 //     any relayed content (see the long comment directly above
-//     GetBlockTemplate's own `id, err := newRandomHexID()` call for
+//     GetBlockTemplate's own `id, err := leaflib.NewRandomHexID()` call for
 //     the exact, already-diagnosed production incident this rule
 //     prevents; a relay-adopted job follows the identical rule).
 //
 // Returns a real error (never a corrupted/partial Job) for malformed,
 // truncated, or algo-mismatched input.
 func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (*Job, error) {
-	if !IsMoneroFamilyAlgo(algo) {
+	if !stratum.IsMoneroFamilyAlgo(algo) {
 		return nil, fmt.Errorf("solo: monero: JobFromTemplateBytes does not support algo %v (only ALGO_RXM or a registered monerod-compatible coin algo is supported)", algo)
 	}
 
@@ -823,7 +690,7 @@ func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (
 	// Real, per-call re-derivation -- never trusted from the wire.
 	// See this file's package doc comment and moneroRelayTemplateWire's
 	// own doc comment above.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(wire.HashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(wire.HashingBlob)
 	if err != nil {
 		return nil, fmt.Errorf("solo: monero: JobFromTemplateBytes: parsing nonce offset from relayed blockhashing_blob: %w", err)
 	}
@@ -864,7 +731,7 @@ func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (
 	// bytes). See GetBlockTemplate's own doc comment above for the
 	// full, already-diagnosed production incident this rule
 	// prevents; a relay-adopted job follows the identical rule.
-	id, err := newRandomHexID()
+	id, err := leaflib.NewRandomHexID()
 	if err != nil {
 		return nil, fmt.Errorf("solo: monero: JobFromTemplateBytes: generating random job id: %w", err)
 	}
@@ -876,7 +743,7 @@ func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (
 		Header:                  wire.HashingBlob,
 		BlockHash:               wire.PrevHash,
 		NetworkTargetDifficulty: wire.Difficulty,
-		TemplateData: &moneroTemplateData{
+		TemplateData: &MoneroTemplateData{
 			HashingBlob:    wire.HashingBlob,
 			TemplateBlob:   wire.TemplateBlob,
 			NonceOffset:    nonceOffset,
@@ -896,7 +763,7 @@ func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (
 
 // TemplateBytesForRelay implements NodeClient -- the real, production
 // counterpart to JobFromTemplateBytes above: serializes job's real
-// underlying *moneroTemplateData (plus job.BlockHash, the real
+// underlying *MoneroTemplateData (plus job.BlockHash, the real
 // prev_hash JobFromTemplateBytes needs to rebuild Job.BlockHash) into
 // the moneroRelayTemplateWire bytes JobFromTemplateBytes reconstructs
 // from, for relay publishing/comparison (job.go's
@@ -904,17 +771,17 @@ func (c *MoneroNodeClient) JobFromTemplateBytes(data []byte, algo poolpb.Algo) (
 // bookkeeping).
 //
 // Returns (nil, nil) -- never an error -- if job is nil or
-// job.TemplateData does not hold the expected real *moneroTemplateData
+// job.TemplateData does not hold the expected real *MoneroTemplateData
 // (e.g. a nil/zero-value Job, or one built by some other coin's
 // NodeClient): this must never be treated as a reason to fail the
-// primary tip-poll/publish path, matching solo.NodeClient.
+// primary tip-poll/publish path, matching jobs.NodeClient.
 // TemplateBytesForRelay's own interface doc comment and the Tari
 // NodeClient implementation's identical contract.
 func (c *MoneroNodeClient) TemplateBytesForRelay(job *Job) ([]byte, error) {
 	if job == nil {
 		return nil, nil
 	}
-	data, ok := job.TemplateData.(*moneroTemplateData)
+	data, ok := job.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
 		return nil, nil
 	}
@@ -1180,7 +1047,7 @@ type AuxChainSubmitter interface {
 // AuxChainSubmitter.
 var _ AuxChainSubmitter = (*MoneroNodeClient)(nil)
 
-// parseMoneroBlockHeaderNonceOffset computes the REAL, CURRENT byte
+// ParseMoneroBlockHeaderNonceOffset computes the REAL, CURRENT byte
 // offset of the 4-byte nonce field within blockhashingBlob by actually
 // walking Monero's real block_header varint fields
 // (major_version -> minor_version -> timestamp), each a standard
@@ -1190,7 +1057,7 @@ var _ AuxChainSubmitter = (*MoneroNodeClient)(nil)
 // fixed offset (see this file's package doc comment for why that would
 // be a real, latent, timestamp-growth-triggered bug) — every call walks
 // the real bytes of whatever blob is passed in.
-func parseMoneroBlockHeaderNonceOffset(blockhashingBlob []byte) (int, error) {
+func ParseMoneroBlockHeaderNonceOffset(blockhashingBlob []byte) (int, error) {
 	offset := 0
 
 	// major_version (varint)
@@ -1233,14 +1100,14 @@ func parseMoneroBlockHeaderNonceOffset(blockhashingBlob []byte) (int, error) {
 
 // moneroMax256 is 2^256 - 1, the real max value of Monero's 256-bit
 // difficulty-check space (boost::multiprecision::uint256_t's max in the
-// real difficulty.cpp check_hash_128 — see moneroDifficultyFromHash's
+// real difficulty.cpp check_hash_128 — see MoneroDifficultyFromHash's
 // doc comment).
 var moneroMax256 = func() *big.Int {
 	max := new(big.Int).Lsh(big.NewInt(1), 256)
 	return max.Sub(max, big.NewInt(1))
 }()
 
-// moneroDifficultyFromHash implements Monero's own real
+// MoneroDifficultyFromHash implements Monero's own real
 // difficulty-comparison formula, INDEPENDENTLY confirmed from Monero's
 // real source (src/cryptonote_basic/difficulty.cpp, check_hash_128 —
 // fetched and read directly this session, not assumed/guessed):
@@ -1275,7 +1142,7 @@ var moneroMax256 = func() *big.Int {
 //     equivalent, session.go-friendly "produce a uint64 diff, then the
 //     caller compares diff >= job.NetworkTargetDifficulty" shape this
 //     codebase's NodeClient.BuildCandidateBlock contract already uses
-//     for every other algo (see node.go's tariBuildCandidateBlock /
+//     for every other algo (see node.go's BuildTariCandidateBlock /
 //     rxtLittleEndianDifficulty) — clamped to math.MaxUint64 rather
 //     than overflowing, exactly like RXT's own clamp.
 //
@@ -1284,7 +1151,7 @@ var moneroMax256 = func() *big.Int {
 // from or reusing Tari's Rust-sourced formula — even though both
 // ultimately share the little-endian-whole-buffer convention once
 // actually checked against their real respective upstreams.
-func moneroDifficultyFromHash(hash []byte) (uint64, error) {
+func MoneroDifficultyFromHash(hash []byte) (uint64, error) {
 	if len(hash) == 0 {
 		return 0, errMoneroHashIsZero
 	}

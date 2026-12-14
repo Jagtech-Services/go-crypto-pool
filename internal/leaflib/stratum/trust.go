@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package stratum
 
 import (
 	"crypto/rand"

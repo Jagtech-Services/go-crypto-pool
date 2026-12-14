@@ -187,8 +187,8 @@ func TestTwoSessionsWithCollidingXNGetDistinctJobs(t *testing.T) {
 	if sessA.XN() != sessB.XN() {
 		t.Fatalf("setup failure: the two sessions did NOT collide on xn (%q vs %q) -- collideSessionXN must pin both to the same value for this test to mean anything", sessA.XN(), sessB.XN())
 	}
-	if sessA.sessionID == sessB.sessionID {
-		t.Fatalf("setup failure: expected two genuinely distinct sessions, both have sessionID %q", sessA.sessionID)
+	if sessA.SessionID == sessB.SessionID {
+		t.Fatalf("setup failure: expected two genuinely distinct sessions, both have sessionID %q", sessA.SessionID)
 	}
 
 	// The fix itself: identical xn, but genuinely distinct job-cache
@@ -205,11 +205,11 @@ func TestTwoSessionsWithCollidingXNGetDistinctJobs(t *testing.T) {
 	// ... and genuinely distinct *Job VALUES, not one shared object.
 	// This is the assertion that speaks to the real damage: a shared
 	// *Job means a shared nonceMu/usedNonces set.
-	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.currentDifficulty.Load())
+	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session A): %v", err)
 	}
-	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.currentDifficulty.Load())
+	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session B): %v", err)
 	}
@@ -232,9 +232,7 @@ func TestTwoSessionsWithCollidingXNGetDistinctJobs(t *testing.T) {
 	if got := h.node.templateCalls.Load(); got != 2 {
 		t.Fatalf("GetBlockTemplate call count = %d, want 2 (one genuine template per session, even though both drew the same xn)", got)
 	}
-	h.jm.mu.RLock()
-	cached := len(h.jm.perSession)
-	h.jm.mu.RUnlock()
+	cached, _ := h.jm.CacheSizes()
 	if cached != 2 {
 		t.Fatalf("len(jm.perSession) = %d, want 2 -- two colliding-xn sessions must occupy two SEPARATE cache entries", cached)
 	}
@@ -425,11 +423,11 @@ func TestCollidingXNSessionsGetDistinctSharedTemplateDerivedJobs(t *testing.T) {
 		t.Fatalf("BUG (shared-template path): two colliding-xn RXM sessions were served the SAME job_id %q -- each must get its own job derived from the one shared template", respA.Result.Job.JobID)
 	}
 
-	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.currentDifficulty.Load())
+	jobA, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessA.JobKey(), sessA.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session A): %v", err)
 	}
-	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.currentDifficulty.Load())
+	jobB, err := h.jm.JobForSessionAtDifficulty(context.Background(), sessB.JobKey(), sessB.CurrentDifficulty.Load())
 	if err != nil {
 		t.Fatalf("JobForSessionAtDifficulty(session B): %v", err)
 	}
@@ -446,9 +444,7 @@ func TestCollidingXNSessionsGetDistinctSharedTemplateDerivedJobs(t *testing.T) {
 		t.Fatalf("GetBlockTemplate call count = %d, want exactly 1 (shared-template mode must still collapse every session onto ONE real fetch)", got)
 	}
 
-	h.jm.mu.RLock()
-	cached := len(h.jm.perSession)
-	h.jm.mu.RUnlock()
+	cached, _ := h.jm.CacheSizes()
 	if cached != 2 {
 		t.Fatalf("len(jm.perSession) = %d, want 2 -- one entry per session, off the single shared template", cached)
 	}

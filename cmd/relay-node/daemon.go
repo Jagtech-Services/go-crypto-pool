@@ -13,13 +13,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
 // Daemon is relay-node's entire runtime: a single configured
-// solo.NodeClient (one physical node -- Tari GRPC or a
+// jobs.NodeClient (one physical node -- Tari GRPC or a
 // monerod-JSON-RPC-compatible endpoint, see NewDaemon) polled for its
 // chain tip, publishing the real, coin-specific block template onto
 // the shared relay.Relay whenever the tip genuinely advances, plus a
@@ -36,14 +36,14 @@ import (
 // last-observed tip height).
 type Daemon struct {
 	// Node is this instance's single configured block-source
-	// connection. For -coin=tari this is a *solo.GRPCNodeClient
+	// connection. For -coin=tari this is a *jobs.GRPCNodeClient
 	// talking to a real Tari base node; for -coin=monero it is a
-	// *solo.MoneroNodeClient talking to either raw monerod (ALGO_XMR)
+	// *jobs.MoneroNodeClient talking to either raw monerod (ALGO_XMR)
 	// or a minotari_merge_mining_proxy listener (ALGO_RXM) -- see
-	// solo.MoneroNodeClient's own doc comment for that same
+	// jobs.MoneroNodeClient's own doc comment for that same
 	// baseURL-dual-purpose convention leaf-direct/leaf-solo already
 	// rely on. Required.
-	Node solo.NodeClient
+	Node jobs.NodeClient
 
 	// Relay is the shared, best-effort NATS relay this instance
 	// publishes fresh templates to and subscribes to found-block
@@ -79,7 +79,7 @@ type Daemon struct {
 	// networkFromString/networkLabel).
 	Network string
 
-	// PayoutAddress is passed to every solo.NodeClient.GetBlockTemplate
+	// PayoutAddress is passed to every jobs.NodeClient.GetBlockTemplate
 	// call. This daemon does no payouts of its own -- see this
 	// binary's own doc comment / the PR description for the explicit,
 	// unresolved "what address convention should relay-node use"
@@ -95,7 +95,7 @@ type Daemon struct {
 
 // NewDaemon constructs a ready-to-use Daemon. logger defaults to
 // log.Default() if nil.
-func NewDaemon(node solo.NodeClient, r *relay.Relay, algo poolpb.Algo, coin, network, payoutAddress string, logger *log.Logger) *Daemon {
+func NewDaemon(node jobs.NodeClient, r *relay.Relay, algo poolpb.Algo, coin, network, payoutAddress string, logger *log.Logger) *Daemon {
 	if logger == nil {
 		logger = log.Default()
 	}
@@ -109,7 +109,7 @@ func NewDaemon(node solo.NodeClient, r *relay.Relay, algo poolpb.Algo, coin, net
 // on a genuine height increase over the last-observed value, fetches
 // a fresh real block template and best-effort-publishes it over
 // d.Relay (see publishTemplateForHeight). Mirrors
-// solo.JobManager.tipPollLoop's own "seed baseline on first
+// jobs.JobManager.tipPollLoop's own "seed baseline on first
 // observation, only act on a genuine increase" logic exactly (see
 // job.go) -- this is a deliberate behavioral match, not a
 // coincidence, so relay-node's own tip-poll semantics are consistent
@@ -218,11 +218,11 @@ func (d *Daemon) publishTemplateForHeight(ctx context.Context, height uint64) er
 //     chain and all), genuinely sufficient for a subscribing leaf's
 //     own job-construction code to rebuild an equivalent Job from
 //     scratch, since it is byte-for-byte the same message
-//     solo.GetBlockTemplate itself just received from the base node.
+//     jobs.GetBlockTemplate itself just received from the base node.
 //     Deliberately NOT delegated to
 //     node.TemplateBytesForRelay(job) here even though the Monero
 //     branch below now is: relay-node's -coin=tari NodeClient is
-//     always a real *solo.GRPCNodeClient (see main.go's NewGRPCNodeClient
+//     always a real *jobs.GRPCNodeClient (see main.go's NewGRPCNodeClient
 //     construction), and GRPCNodeClient.TemplateBytesForRelay is a
 //     hard-coded "not supported" stub for every call (see node.go's
 //     errRelayTemplateAdoptionNotSupported doc comment: leaf-solo's
@@ -234,9 +234,9 @@ func (d *Daemon) publishTemplateForHeight(ctx context.Context, height uint64) er
 //     NodeClient.
 //   - Monero-family (RXM/XMR): delegates to
 //     node.TemplateBytesForRelay(job), the EXACT SAME
-//     solo.NodeClient method leaf-direct's own solo/job.go
+//     jobs.NodeClient method leaf-direct's own solo/job.go
 //     (publishTemplateForJob/jobForSession) calls, and whose
-//     *solo.MoneroNodeClient implementation (monero_node.go) encodes
+//     *jobs.MoneroNodeClient implementation (monero_node.go) encodes
 //     the richer moneroRelayTemplateWire JSON struct (hashing_blob/
 //     template_blob/seed_hash/prev_hash/difficulty/height/
 //     reserved_offset) that MoneroNodeClient.JobFromTemplateBytes
@@ -257,7 +257,7 @@ func (d *Daemon) publishTemplateForHeight(ctx context.Context, height uint64) er
 // silently paper over (publishTemplateForHeight's caller already
 // treats a non-nil error here as non-fatal, publishing a bare tip
 // notification instead -- see that function's doc comment).
-func templateDataForJob(coin string, node solo.NodeClient, job *solo.Job) ([]byte, error) {
+func templateDataForJob(coin string, node jobs.NodeClient, job *jobs.Job) ([]byte, error) {
 	switch coin {
 	case coinTari:
 		result, ok := job.TemplateData.(*tari_generated.GetNewBlockResult)
@@ -325,7 +325,7 @@ func (d *Daemon) SubscribeFoundBlocks() (unsubscribe func(), err error) {
 // marshalBlockForRelay); internal/leaflib/direct/session.go's own
 // ALGO_RXM/ALGO_XMR/etc block-find branch now publishes Monero-family
 // BlockData as the raw, already-nonce-patched
-// solo.MoneroCandidate.TemplateBlob bytes (no proto marshal step --
+// jobs.MoneroCandidate.TemplateBlob bytes (no proto marshal step --
 // MoneroCandidate is a plain byte slice, no proto involved). Both
 // coin families are handled below via a real decode+resubmit.
 func (d *Daemon) handleFoundBlock(msg relay.BlockMessage) {
@@ -350,7 +350,7 @@ func (d *Daemon) handleFoundBlock(msg relay.BlockMessage) {
 		}
 		d.Logger.Printf("relay-node: local resubmission SUCCEEDED for relayed block (height=%d hash=%s publisher=%s)", msg.Height, msg.Hash, msg.PublisherID)
 	case coinMonero:
-		candidate := &solo.MoneroCandidate{TemplateBlob: msg.BlockData}
+		candidate := &jobs.MoneroCandidate{TemplateBlob: msg.BlockData}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := d.Node.SubmitBlock(ctx, candidate); err != nil {

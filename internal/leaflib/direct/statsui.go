@@ -117,14 +117,15 @@ func (s *Server) Stats() Stats {
 	st.Sessions = make([]SessionStat, 0, len(s.sessions))
 
 	for _, sess := range s.sessions {
-		st.TotalShares += sess.shareCount.Load()
-		st.TotalBlocks += sess.blockCount.Load()
+		st.TotalShares += sess.ShareCount.Load()
+		st.TotalBlocks += sess.BlockCount.Load()
 
-		addr := sess.Identity().Address
-		worker := sess.Identity().Worker
-		agent := sess.Identity().Agent
-		remoteIP := directmetrics.RemoteIPOf(sess.mc.RemoteAddr())
-		diff := sess.currentDifficulty.Load()
+		identity := sess.Identity()
+		addr := identity.Address
+		worker := identity.Worker
+		agent := identity.Agent
+		remoteIP := directmetrics.RemoteIPOf(sess.MC.RemoteAddr())
+		diff := sess.CurrentDifficulty.Load()
 
 		if remoteIP != "" {
 			ipSet[remoteIP] = struct{}{}
@@ -135,22 +136,22 @@ func (s *Server) Stats() Stats {
 		diffs = append(diffs, diff)
 
 		remoteAddr := ""
-		if sess.mc.RemoteAddr() != nil {
-			remoteAddr = sess.mc.RemoteAddr().String()
+		if sess.MC.RemoteAddr() != nil {
+			remoteAddr = sess.MC.RemoteAddr().String()
 		}
-		hashrate := leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt)
+		hashrate := leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt)
 		st.Sessions = append(st.Sessions, SessionStat{
-			SessionID:         sess.sessionID,
+			SessionID:         sess.SessionID,
 			Address:           addr,
 			Worker:            worker,
 			Agent:             agent,
 			RemoteAddr:        remoteAddr,
-			ConnectedAt:       sess.connectedAt,
+			ConnectedAt:       sess.ConnectedAt,
 			CurrentDifficulty: diff,
-			ShareCount:        sess.shareCount.Load(),
-			BlockCount:        sess.blockCount.Load(),
+			ShareCount:        sess.ShareCount.Load(),
+			BlockCount:        sess.BlockCount.Load(),
 			EstimatedHashrate: hashrate,
-			Relogins:          sess.loginHistory.Len(),
+			Relogins:          sess.LoginHistory.Len(),
 		})
 		st.TotalEstimatedHashrate += hashrate
 	}
@@ -456,15 +457,15 @@ func formatHashrate(hz float64) string {
 func (s *Server) StatsHTMLHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := s.Stats()
-		shown, truncated := capSessionsForDisplay(st.Sessions, s.statsPageMaxSessions)
+		shown, truncated := capSessionsForDisplay(st.Sessions, s.StatsPageMaxSessions)
 		data := statsPageData{
 			GeneratedAt:          time.Now().UTC().Format(time.RFC3339),
 			Stats:                st,
 			MaxAddressLabels:     s.maxAddressLabels,
 			AddressCapped:        len(st.MinersByAddress) > 0 && st.MinersByAddress[len(st.MinersByAddress)-1].Address == "other",
-			HideRemoteAddress:    s.hideRemoteAddress.Load(),
+			HideRemoteAddress:    s.HideRemoteAddress.Load(),
 			ShownSessions:        shown,
-			StatsPageMaxSessions: s.statsPageMaxSessions,
+			StatsPageMaxSessions: s.StatsPageMaxSessions,
 			SessionsCapped:       truncated,
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

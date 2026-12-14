@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"errors"
@@ -84,22 +84,6 @@ func ValidateAddressForAlgo(algo poolpb.Algo, address string) error {
 		}
 		return errors.New("invalid address provided: no address validator configured for this leaf's algo")
 	}
-}
-
-// IsMoneroFamilyAlgo reports whether algo is served by a
-// monerod-JSON-RPC-compatible NodeClient (MoneroNodeClient,
-// monero_node.go) -- ALGO_RXM (the existing, untouched Tari-merge-
-// mined-Monero path) OR any confirmed standalone coin in
-// internal/coinprofile.Registry (ALGO_XMR and the other new algo
-// values). Used by MoneroNodeClient.GetBlockTemplate's own algo gate
-// and by leaf-solo/leaf-direct's coin-conditional NodeClient
-// construction.
-func IsMoneroFamilyAlgo(algo poolpb.Algo) bool {
-	if algo == poolpb.Algo_ALGO_RXM {
-		return true
-	}
-	_, ok := coinprofile.ByAlgo(algo)
-	return ok
 }
 
 // validateTariLoginAddress is validateAddressForAlgo's Tari-side real

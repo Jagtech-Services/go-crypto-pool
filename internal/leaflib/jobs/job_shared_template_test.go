@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"context"
@@ -8,53 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
-// sharedTemplateStampedeSessionCount is the number of genuinely DIFFERENT
-// per-session job-cache keys the cold-start-stampede regression test below
-// drives concurrently. The real live incident this whole file exists
-// for involved ~13,500 simultaneously-reconnecting miners producing
-// 41,783 "new block template fetched" log lines for the SAME block
-// height inside a 90-second window (see this fix's brief), so a
-// four-digit session count is the realistic shape to assert against -- not
-// a token 2 or 3.
 const sharedTemplateStampedeSessionCount = 1000
 
-// TestJobForSessionSharedTemplateCollapsesColdStartStampedeToOneDaemonCall
-// is THE regression test for this fix, and reproduces the real
-// production incident directly: a genuine cold start (empty job cache,
-// no shared template yet) with sharedTemplateStampedeSessionCount
-// simultaneously-arriving sessions, every one of them carrying its own
-// genuinely DIFFERENT, freshly-minted job-cache key
-// (leaflib.NewJobCacheKey is
-// per-connection -- see this fix's brief), must produce EXACTLY ONE
-// real NodeClient.GetBlockTemplate call, not one per session.
-//
-// Before this fix, solo.JobManager.jobForSession called
-// jm.cfg.Node.GetBlockTemplate on ANY per-session cache miss. jm.genLocks
-// correctly collapsed concurrent first-requests for the SAME session
-// into one fetch, but every DIFFERENT session still got its OWN independent
-// daemon round trip -- so N reconnecting sessions produced N real RPC
-// calls for the exact same underlying chain tip. On the live
-// sxmr-phx-dump host that overloaded the upstream
-// minotari_merge_mining_proxy into returning
-// `rpc error -32603: Internal error`, and (because each fetch
-// invalidated the job the previous session was already working)
-// rejected 21-40% of submitted shares as stale/expired while genuine
-// cryptographic-validation failures stayed negligible (~0.15%).
-//
-// This test asserts all three properties the fix must hold
-// simultaneously:
-//
-//  1. EXACTLY ONE real GetBlockTemplate call across all N sessions.
-//  2. Every session still gets its OWN distinct Job.ID (per-session
-//     Job objects are preserved -- this fix shares the underlying
-//     TEMPLATE, never one literal *Job handed to every session; see
-//     the brief's "What NOT to change" section).
-//  3. Every session's Job carries EXACTLY the difficulty THAT session
-//     asked for, never some other concurrently-arriving session's.
+// Simultaneous logins must share one daemon request while retaining
+// distinct job IDs and the difficulty requested by each session.
 func TestJobForSessionSharedTemplateCollapsesColdStartStampedeToOneDaemonCall(t *testing.T) {
 	node := &fakeNodeClient{height: 3_500_100, targetDifficulty: 900_000, mergeMiningHash: []byte("shared-tip-merge-mining-hash-32b")}
 	jm := NewJobManager(JobManagerConfig{
@@ -501,7 +463,7 @@ func TestTariAlgosKeepPerSessionIndependentTemplateFetch(t *testing.T) {
 		poolpb.Algo_ALGO_RXT,
 	} {
 		algo := algo
-		t.Run(algoWireName(algo), func(t *testing.T) {
+		t.Run(leaflib.AlgoWireName(algo), func(t *testing.T) {
 			node := &fakeNodeClient{height: 42, mergeMiningHash: []byte("tari-scope-guard-merge-hash-32b")}
 			jm := NewJobManager(JobManagerConfig{
 				Node: node, Algo: algo, PayoutAddress: "tari-payout-address",

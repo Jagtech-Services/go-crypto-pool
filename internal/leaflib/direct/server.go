@@ -38,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/workpool"
 	"log"
 	"net"
 	"net/http"
@@ -52,19 +53,20 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/addressflags"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/chainheight"
 	directmetrics "github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/direct/metrics"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/transport"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
 // Server ties together internal/leaflib.ConnectionManager (miner
-// connection lifecycle, reused as-is), a solo.JobManager (reused as-is
-// — this package only supplies its own solo.NodeClient implementation,
+// connection lifecycle, reused as-is), a jobs.JobManager (reused as-is
+// — this package only supplies its own jobs.NodeClient implementation,
 // see node.go), a validator.Registry (reused as-is, real per-algo PoW
 // checking), a transport.ShareTransport (the real, genuinely new
 // wiring point vs. leaf-solo — every validated share/block goes here
@@ -73,9 +75,11 @@ import (
 // *relay.Relay (best-effort NATS block broadcast/resubmit, no-op when
 // unconfigured).
 type Server struct {
+	stratum.ServerCore
+
 	cm         *leaflib.ConnectionManager
-	jobManager *solo.JobManager
-	node       solo.NodeClient
+	jobManager *jobs.JobManager
+	node       jobs.NodeClient
 	validators validator.Registry
 	network    poolpb.Network
 	logger     *log.Logger
@@ -93,7 +97,7 @@ type Server struct {
 	// chainheight.TipInfoSource. Stopped from Shutdown.
 	chainHeightPoller *chainheight.Poller
 
-	vardiff solo.VardiffConfig
+	vardiff leaflib.VardiffConfig
 
 	// trustConfig gates the real, legacy-ported probabilistic
 	// RandomX-validation-skip mechanism for RXT/RXM shares (see
@@ -108,23 +112,7 @@ type Server struct {
 	// see EnableTrust's own doc comment below for the explicit risk
 	// framing an operator enabling this on leaf-direct should
 	// understand before doing so.
-	trustConfig solo.TrustConfig
-
-	// invalidShareGuardConfig mirrors solo.Server's own identical
-	// field exactly -- see leaflib.InvalidShareGuard's doc comment
-	// for the full DISPATCH_BRIEF.md 2026-09-10 Fix 2b rationale.
-	// Defaults to leaflib.DefaultInvalidShareGuardConfig() (enabled)
-	// in NewServer; overridable via SetInvalidShareGuardConfig.
-	invalidShareGuardConfig leaflib.InvalidShareGuardConfig
-
-	// addressFlags mirrors solo.Server's own identical field exactly
-	// -- see that field's doc comment. leaf-direct's Cache is fed by
-	// a real backend poll (addressflags.HTTPSource) rather than
-	// leaf-solo's local file (addressflags.FileSource) -- see
-	// cmd/leaf-direct/main.go's wiring -- but the enforcement logic
-	// in session.go's handleLogin/vardiff.go's maybeRetarget is
-	// identical either way.
-	addressFlags *addressflags.Cache
+	trustConfig stratum.TrustConfig
 
 	mu       sync.RWMutex
 	sessions map[uint64]*Session
@@ -134,20 +122,6 @@ type Server struct {
 
 	metrics          *directmetrics.Metrics
 	maxAddressLabels int
-
-	// statsPageMaxSessions caps how many SessionStat rows
-	// StatsHTMLHandler actually renders in its "Connected sessions"
-	// table -- NOT the same as ActiveSessions (which stays uncapped)
-	// and NOT applied inside Stats() itself (see
-	// capSessionsForDisplay's own doc comment in statsui.go for the
-	// full rationale: Stats() is also used by tests and other
-	// internal callers that legitimately want the full, uncapped
-	// list). Defaults to DefaultStatsPageMaxSessions.
-	// 0/negative disables the cap entirely (render everything),
-	// mirroring this codebase's existing zero-disables convention
-	// (e.g. idleTimeout/noShareTimeout). Set via
-	// SetStatsPageMaxSessions.
-	statsPageMaxSessions int
 
 	// Backend-transport health tracking (statsui.go's Stats() reads
 	// these) — leaf-direct's analogue of leaf-proxy's
@@ -161,12 +135,6 @@ type Server struct {
 	lastTransportKind   atomic.Value // string
 	lastTransportAt     atomic.Value // time.Time
 
-	// hideRemoteAddress mirrors internal/leaflib/solo/server.go's
-	// identical field exactly — see that doc comment (including its
-	// FIX_BRIEF.md finding #20 atomic.Bool rationale). Defaults to
-	// false; set via SetHideRemoteAddress.
-	hideRemoteAddress atomic.Bool
-
 	// randomxPool mirrors solo.Server's own identical field exactly —
 	// see solo/asyncvalidation.go's package doc comment for the full
 	// production incident/rationale. leaf-direct has the exact same
@@ -174,7 +142,7 @@ type Server struct {
 	// calls validator.RandomXValidator.Validate inline for RXT/RXM), so
 	// it reuses solo's exported AsyncValidationPool rather than
 	// duplicating the type.
-	randomxPool *solo.AsyncValidationPool
+	randomxPool *workpool.AsyncValidationPool
 
 	// forwardPool is Fix 12's (DISPATCH_BRIEF.md 2026-09-10) own
 	// SEPARATE, dedicated worker pool for session.go's
@@ -191,13 +159,13 @@ type Server struct {
 	// Dispatching these calls onto this leaf pool instead means a
 	// slow backend can only ever saturate ITS OWN bounded pool, never
 	// borrow capacity from (or block) real RandomX validation.
-	// Reuses solo.AsyncValidationPool's exact same generic
+	// Reuses workpool.AsyncValidationPool's exact same generic
 	// closure-dispatching implementation (it has nothing
 	// RandomX-specific in its actual mechanics, only in its doc
 	// comments -- see that type's own doc comment) rather than
 	// hand-rolling a second bounded-queue-plus-fixed-workers type for
 	// what is structurally the identical shape.
-	forwardPool *solo.AsyncValidationPool
+	forwardPool *workpool.AsyncValidationPool
 
 	// jobFetchPool is the CLOSE-WAIT-accumulation production-incident
 	// fix (phx-dump.supportxmr.com, leaf-direct -legacy-mode, ~20k+
@@ -215,7 +183,7 @@ type Server struct {
 	// currently-cached session at once, see solo/job.go's
 	// jobForSession doc
 	// comment), that call acquires a per-xn generation lock inside
-	// solo.JobManager (originally a single server/process-wide genMu
+	// jobs.JobManager (originally a single server/process-wide genMu
 	// sync.Mutex shared across EVERY xn; narrowed to per-xn
 	// granularity by a later, related fix -- see solo/job.go's
 	// genLocks field doc comment -- but the property that matters
@@ -239,7 +207,7 @@ type Server struct {
 	// its own dedicated, bounded worker pool instead, so it can never
 	// again block any session's own read-loop goroutine -- mirroring
 	// forwardPool's/randomxPool's exact same "dispatch off the read
-	// loop onto a bounded solo.AsyncValidationPool via TrySubmit"
+	// loop onto a bounded workpool.AsyncValidationPool via TrySubmit"
 	// shape. Deliberately a THIRD, separate pool from both of those
 	// (not reused): the actual contended resource here (the
 	// generation lock, and transitively the downstream node's
@@ -250,7 +218,7 @@ type Server struct {
 	// for other sessions, exactly the cross-resource-contention
 	// failure mode forwardPool's own doc comment already describes
 	// avoiding for randomxPool.
-	jobFetchPool *solo.AsyncValidationPool
+	jobFetchPool *workpool.AsyncValidationPool
 
 	// repushPool is the SECOND, related-but-distinct production-
 	// incident fix on top of jobFetchPool above (same leaf,
@@ -290,10 +258,10 @@ type Server struct {
 	// comment for the second): this pool moves the
 	// s.invalidateAndRepushJobs(source) call itself off tipPollLoop's
 	// (or firePendingRepush's timer's) own goroutine, via the exact
-	// same dispatch-onto-a-bounded-solo.AsyncValidationPool-via-
+	// same dispatch-onto-a-bounded-workpool.AsyncValidationPool-via-
 	// TrySubmit shape jobFetchPool/randomxPool/forwardPool already
 	// use. Deliberately constructed with EXACTLY 1 worker (see
-	// NewServer), NOT solo.DefaultAsyncValidationWorkers()
+	// NewServer), NOT workpool.DefaultAsyncValidationWorkers()
 	// (runtime.NumCPU()) like every other pool on this Server: unlike
 	// randomxPool/forwardPool/jobFetchPool (which all benefit from
 	// real parallelism across independent sessions/submits),
@@ -308,7 +276,7 @@ type Server struct {
 	// invocations of it against each other -- the real per-session
 	// fan-out parallelism now lives INSIDE invalidateAndRepushJobs
 	// itself (see that method's own doc comment).
-	repushPool *solo.AsyncValidationPool
+	repushPool *workpool.AsyncValidationPool
 
 	// debugLogger is nil unless ServerConfig.Debug was set (see
 	// cmd/leaf-direct/main.go's -debug/LEAF_DIRECT_DEBUG wiring) --
@@ -357,8 +325,8 @@ type Server struct {
 
 	// lastRepushHeight/lastRepushSet/lastRepushAt record the
 	// (height, time) of the last miner-visible repush THIS Server
-	// actually performed -- NOT solo.JobManager's own tracked best
-	// (see solo.JobManager.CurrentBest), which updates immediately/
+	// actually performed -- NOT jobs.JobManager's own tracked best
+	// (see jobs.JobManager.CurrentBest), which updates immediately/
 	// unconditionally on every genuinely-better candidate regardless
 	// of whether Server has chosen to defer the repush yet.
 	lastRepushHeight uint64
@@ -400,7 +368,7 @@ type Server struct {
 	noShareSweepDone chan struct{}
 
 	// noShareSweepNow is a test-only clock seam (mirrors
-	// solo.MoneroNodeClient's own nowFunc convention exactly): nil in
+	// jobs.MoneroNodeClient's own nowFunc convention exactly): nil in
 	// production, so sweepNoShareSessions always calls time.Now();
 	// overridden by this package's own no-share-timeout tests so they
 	// never sleep-based-test a real multi-minute window.
@@ -456,24 +424,24 @@ const defaultForwardPoolWorkers = 16
 // ServerConfig configures a Server.
 type ServerConfig struct {
 	ConnectionManager *leaflib.ConnectionManager
-	JobManager        *solo.JobManager
+	JobManager        *jobs.JobManager
 
 	// Node is this leaf's coin-agnostic NodeClient, used by
 	// session.go's handleSubmit to build the real, algo-appropriate
 	// candidate block for a validated share (BuildCandidateBlock) —
-	// see internal/leaflib/solo/node.go's NodeClient doc comment. This
+	// see internal/leaflib/jobs/node.go's NodeClient doc comment. This
 	// is the SAME real NodeClient (this package's own node.go
 	// implementation, backed by a real per-node-injectable GRPC
 	// client) JobManager was constructed with as its own template
 	// source — see cmd/leaf-direct/main.go's wiring. REQUIRED: a nil
 	// Node means handleSubmit cannot construct a candidate block for
 	// ANY submit, share or block-find alike.
-	Node solo.NodeClient
+	Node jobs.NodeClient
 
 	Validators validator.Registry
 	Network    poolpb.Network
 	Logger     *log.Logger
-	Vardiff    solo.VardiffConfig
+	Vardiff    leaflib.VardiffConfig
 
 	// Transport is REQUIRED — this is leaf-direct's whole reason for
 	// existing (forwarding validated shares/blocks to the real
@@ -501,7 +469,7 @@ type ServerConfig struct {
 
 	// Algo is the single mining algorithm this Server's JobManager was
 	// configured for (mirrors solo's own single-algo-per-process
-	// model — see solo.JobManagerConfig.Algo's doc comment). Surfaced
+	// model — see jobs.JobManagerConfig.Algo's doc comment). Surfaced
 	// on relay-published BlockMessage.Algo as a coin-agnostic string
 	// label (see currentAlgoLabel).
 	Algo poolpb.Algo
@@ -538,7 +506,7 @@ type ServerConfig struct {
 	Debug *leaflib.DebugLogger
 
 	// MonerodURL is this leaf's real monerod JSON-RPC base URL (the
-	// SAME address Node -- solo.NewMoneroNodeClient -- is already
+	// SAME address Node -- jobs.NewMoneroNodeClient -- is already
 	// configured against, see cmd/leaf-direct/main.go's -monerod-url/
 	// LEAF_DIRECT_MONEROD_URL) -- used ONLY to construct this
 	// Server's own, independent moneroHeaderResolver
@@ -598,7 +566,7 @@ type ServerConfig struct {
 	// NoShareTimeout is the connection-hygiene threshold this
 	// feature's own brief describes: a session that connects and
 	// never produces a single genuinely accepted share (see
-	// Session.shareCount) within this long gets disconnected by a
+	// Session.ShareCount) within this long gets disconnected by a
 	// periodic sweep (runNoShareSweep) -- a huge number of miners at
 	// real production scale connect and only ever send periodic
 	// keepalived messages, never a real submit, wasting a connection
@@ -642,7 +610,7 @@ type MergeMineChainConfig struct {
 
 	// AuxChainID is the aux-chain identifier a merge-mining proxy's
 	// own submit_block response tags THIS chain's "_aux.chains" entry
-	// with (see solo.AuxChainResult.ChainID's doc comment -- Tari's
+	// with (see jobs.AuxChainResult.ChainID's doc comment -- Tari's
 	// own real minotari_merge_mining_proxy convention, confirmed
 	// against tari-project/tari's own source, is "xtr").
 	// Required non-empty.
@@ -657,14 +625,13 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	s := &Server{
 		cm: cfg.ConnectionManager, jobManager: cfg.JobManager, node: cfg.Node,
-		vardiff:              cfg.Vardiff.Normalized(),
-		sessions:             make(map[uint64]*Session),
-		maxAddressLabels:     directmetrics.DefaultMaxAddressLabels,
-		statsPageMaxSessions: DefaultStatsPageMaxSessions,
-		validators:           cfg.Validators, network: cfg.Network, logger: logger,
+		vardiff:          cfg.Vardiff.Normalized(),
+		sessions:         make(map[uint64]*Session),
+		maxAddressLabels: directmetrics.DefaultMaxAddressLabels,
+		ServerCore:       stratum.ServerCore{StatsPageMaxSessions: DefaultStatsPageMaxSessions, InvalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig()},
+		validators:       cfg.Validators, network: cfg.Network, logger: logger,
 		transport: cfg.Transport, multiSubmit: cfg.MultiSubmit, relay: cfg.Relay, algo: cfg.Algo,
 		poolType: cfg.PoolType, poolID: cfg.PoolID,
-		invalidShareGuardConfig: leaflib.DefaultInvalidShareGuardConfig(),
 		// workers=0/queueSize=0 lets NewAsyncValidationPool apply its
 		// own defaults (DefaultAsyncValidationWorkers() ==
 		// runtime.NumCPU() for workers, NOT a hardcoded literal --
@@ -679,12 +646,12 @@ func NewServer(cfg ServerConfig) *Server {
 		// via SetRandomXWorkerPoolSize (see cmd/leaf-direct's
 		// -randomx-workers/-randomx-queue-size flags) before Serve
 		// begins.
-		randomxPool: solo.NewAsyncValidationPool(0, 0),
+		randomxPool: workpool.NewAsyncValidationPool(0, 0),
 		// Fix 12 (DISPATCH_BRIEF.md 2026-09-10): a separate, dedicated
 		// pool for forwardShare/forwardBlock -- see forwardPool's own
 		// doc comment and defaultForwardPoolWorkers' doc comment for
 		// the full rationale/sizing.
-		forwardPool: solo.NewAsyncValidationPool(defaultForwardPoolWorkers, solo.AsyncValidationQueueSize),
+		forwardPool: workpool.NewAsyncValidationPool(defaultForwardPoolWorkers, workpool.AsyncValidationQueueSize),
 		// CLOSE-WAIT fix -- see jobFetchPool's own doc comment above
 		// for the full production-incident rationale. workers=0 lets
 		// NewAsyncValidationPool apply DefaultAsyncValidationWorkers()
@@ -700,7 +667,7 @@ func NewServer(cfg ServerConfig) *Server {
 		// bound needed here: a tip-triggered invalidation can queue a
 		// genuine burst of near-simultaneous first-dispatch job
 		// fetches across many sessions at once.
-		jobFetchPool: solo.NewAsyncValidationPool(0, solo.AsyncValidationQueueSize),
+		jobFetchPool: workpool.NewAsyncValidationPool(0, workpool.AsyncValidationQueueSize),
 		// tipPollLoop-stall fix (brief2.md) -- see repushPool's own
 		// doc comment for the full production-incident rationale and
 		// the explicit "1 worker, not DefaultAsyncValidationWorkers()"
@@ -708,12 +675,12 @@ func NewServer(cfg ServerConfig) *Server {
 		// operation that must never run twice concurrently -- this
 		// pool exists only to get it off tipPollLoop's own goroutine,
 		// not to parallelize it against itself). queueSize is still
-		// solo.AsyncValidationQueueSize (256) -- generous headroom for
+		// workpool.AsyncValidationQueueSize (256) -- generous headroom for
 		// however many notify() calls arrive while one repush pass is
 		// still draining, even though in practice at most one entry
 		// is ever usefully queued at a time (see TrySubmit's own
 		// call sites' doc comments below).
-		repushPool:  solo.NewAsyncValidationPool(1, solo.AsyncValidationQueueSize),
+		repushPool:  workpool.NewAsyncValidationPool(1, workpool.AsyncValidationQueueSize),
 		debugLogger: cfg.Debug,
 	}
 	// defaultBlockForwardTimeout preserves this field's exact pre-fix
@@ -804,8 +771,8 @@ func (s *Server) enableMetrics(reg *prometheus.Registry, version string, maxAddr
 	// server's own MoneroNodeClient, if that's what it's actually
 	// running against -- mirrors solo.Server.EnableMetrics' identical
 	// wiring exactly (both leaf-solo and leaf-direct share the SAME
-	// solo.MoneroNodeClient implementation for -coin=monero).
-	if mnc, ok := s.node.(*solo.MoneroNodeClient); ok {
+	// jobs.MoneroNodeClient implementation for -coin=monero).
+	if mnc, ok := s.node.(*jobs.MoneroNodeClient); ok {
 		mnc.SetReservationUnavailableMetric(m.XNPReservationUnavailableTotal)
 	}
 	return m
@@ -815,7 +782,7 @@ func (s *Server) enableMetrics(reg *prometheus.Registry, version string, maxAddr
 // against this Server's own s.node and wires it into the metrics
 // registered by a prior EnableMetrics call (leaf_monero_chain_height
 // or leaf_tari_chain_height, depending on this leaf's configured
-// algo family -- see solo.IsMoneroFamilyAlgo). Deliberately a
+// algo family -- see stratum.IsMoneroFamilyAlgo). Deliberately a
 // SEPARATE opt-in call rather than folded into EnableMetrics itself:
 // EnableMetrics is exercised by a large number of existing
 // lower-level session/server tests using synthetic NodeClient fakes
@@ -837,34 +804,18 @@ func (s *Server) EnableChainHeightMetrics() {
 	}
 	s.chainHeightPoller = chainheight.New(tipSource, chainheight.DefaultInterval, s.logger)
 	s.chainHeightPoller.Start()
-	if solo.IsMoneroFamilyAlgo(s.algo) {
+	if stratum.IsMoneroFamilyAlgo(s.algo) {
 		s.metrics.SetMoneroChainHeightSource(s.chainHeightPoller.Height)
 	} else {
 		s.metrics.SetTariChainHeightSource(s.chainHeightPoller.Height)
 	}
 }
 
-// SetHideRemoteAddress mirrors internal/leaflib/solo/server.go's
-// identical method exactly — see that doc comment.
-func (s *Server) SetHideRemoteAddress(hide bool) {
-	s.hideRemoteAddress.Store(hide)
-}
-
-// SetStatsPageMaxSessions sets the -stats-page-max-sessions/
-// LEAF_DIRECT_STATS_PAGE_MAX_SESSIONS cap StatsHTMLHandler enforces
-// on its "Connected sessions" table row count -- see
-// statsPageMaxSessions's own doc comment and capSessionsForDisplay
-// in statsui.go for the full rationale. 0/negative disables the cap
-// entirely (render everything).
-func (s *Server) SetStatsPageMaxSessions(max int) {
-	s.statsPageMaxSessions = max
-}
-
 // SetRandomXWorkerPoolSize mirrors solo.Server's own identical
 // method exactly — see that method's doc comment.
 func (s *Server) SetRandomXWorkerPoolSize(workers, queueSize int) {
 	s.randomxPool.Stop()
-	s.randomxPool = solo.NewAsyncValidationPool(workers, queueSize)
+	s.randomxPool = workpool.NewAsyncValidationPool(workers, queueSize)
 }
 
 // SetForwardPoolSize replaces this Server's forwardPool (Fix 12,
@@ -872,14 +823,14 @@ func (s *Server) SetRandomXWorkerPoolSize(workers, queueSize int) {
 // to workers/queueSize -- mirrors SetRandomXWorkerPoolSize's exact
 // same "stop the old one, construct a fresh one" pattern and
 // pre-Serve-only calling convention. workers<=0 falls back to
-// solo.DefaultAsyncValidationWorkers() (runtime.NumCPU()) via
+// workpool.DefaultAsyncValidationWorkers() (runtime.NumCPU()) via
 // NewAsyncValidationPool's own fallback -- an operator who wants
 // forwardPool's own, genuinely different (I/O-bound, not CPU-bound)
 // sizing rationale honored instead should pass a positive workers
 // value explicitly (see defaultForwardPoolWorkers' doc comment).
 func (s *Server) SetForwardPoolSize(workers, queueSize int) {
 	s.forwardPool.Stop()
-	s.forwardPool = solo.NewAsyncValidationPool(workers, queueSize)
+	s.forwardPool = workpool.NewAsyncValidationPool(workers, queueSize)
 }
 
 // SetJobFetchPoolSize replaces this Server's jobFetchPool (CLOSE-WAIT
@@ -888,20 +839,12 @@ func (s *Server) SetForwardPoolSize(workers, queueSize int) {
 // SetRandomXWorkerPoolSize's/SetForwardPoolSize's exact same "stop
 // the old one, construct a fresh one" pattern and pre-Serve-only
 // calling convention. workers<=0 falls back to
-// solo.DefaultAsyncValidationWorkers() (runtime.NumCPU()) via
+// workpool.DefaultAsyncValidationWorkers() (runtime.NumCPU()) via
 // NewAsyncValidationPool's own fallback, matching jobFetchPool's
 // default construction in NewServer.
 func (s *Server) SetJobFetchPoolSize(workers, queueSize int) {
 	s.jobFetchPool.Stop()
-	s.jobFetchPool = solo.NewAsyncValidationPool(workers, queueSize)
-}
-
-// SetInvalidShareGuardConfig mirrors solo.Server's own identical
-// method exactly — see that method's doc comment and
-// leaflib.InvalidShareGuard's package-level doc comment.
-func (s *Server) SetInvalidShareGuardConfig(cfg leaflib.InvalidShareGuardConfig) {
-	s.invalidShareGuardConfig = cfg.Normalized()
-	s.invalidShareGuardConfig.Enabled = cfg.Enabled
+	s.jobFetchPool = workpool.NewAsyncValidationPool(workers, queueSize)
 }
 
 // EnableTrust opts this server into the real, legacy-ported
@@ -942,15 +885,9 @@ func (s *Server) SetInvalidShareGuardConfig(cfg leaflib.InvalidShareGuardConfig)
 // leaf-solo (where it no longer even exists). Must be called before
 // serving any connections to take effect for them — sessions capture
 // s.trustConfig once, at newSession time.
-func (s *Server) EnableTrust(cfg solo.TrustConfig) {
+func (s *Server) EnableTrust(cfg stratum.TrustConfig) {
 	s.trustConfig = cfg.Normalized()
 	s.trustConfig.Enabled = cfg.Enabled
-}
-
-// EnableAddressFlags mirrors solo.Server's own identical method
-// exactly -- see that method's doc comment.
-func (s *Server) EnableAddressFlags(cache *addressflags.Cache) {
-	s.addressFlags = cache
 }
 
 // MetricsHandler returns the Prometheus /metrics HTTP handler if
@@ -969,13 +906,14 @@ func (s *Server) sessionSnapshots() []directmetrics.SessionSnapshot {
 	defer s.mu.RUnlock()
 	out := make([]directmetrics.SessionSnapshot, 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		addr := sess.Identity().Address
-		agent := sess.Identity().Agent
+		identity := sess.Identity()
+		addr := identity.Address
+		agent := identity.Agent
 		out = append(out, directmetrics.SessionSnapshot{
-			Address: addr, RemoteIP: directmetrics.RemoteIPOf(sess.mc.RemoteAddr()),
-			Difficulty: sess.currentDifficulty.Load(),
+			Address: addr, RemoteIP: directmetrics.RemoteIPOf(sess.MC.RemoteAddr()),
+			Difficulty: sess.CurrentDifficulty.Load(),
 			Agent:      agent,
-			Hashrate:   leaflib.EstimateHashrateHz(sess.hashesAccumulated.Load(), sess.connectedAt),
+			Hashrate:   leaflib.EstimateHashrateHz(sess.HashesAccumulated.Load(), sess.ConnectedAt),
 		})
 	}
 	return out
@@ -1101,7 +1039,7 @@ func (s *Server) runNoShareSweep() {
 // sweep: it takes a real, complete snapshot of every currently-live
 // session (RLock'd, mirroring sessionSnapshots' own convention
 // exactly) and, for each one that has NEVER produced a genuinely
-// accepted share (Session.shareCount.Load() == 0, incremented only
+// accepted share (Session.ShareCount.Load() == 0, incremented only
 // in finishSubmit AFTER real validation passes -- never for a
 // rejected/invalid submit) and has been connected longer than
 // s.noShareTimeout, closes it via the exact same mc.Close(...)
@@ -1138,7 +1076,7 @@ func (s *Server) sweepNoShareSessions() {
 	s.mu.RLock()
 	var stale []*Session
 	for _, sess := range s.sessions {
-		if sess.shareCount.Load() == 0 && nowT.Sub(sess.connectedAt) > s.noShareTimeout {
+		if sess.ShareCount.Load() == 0 && nowT.Sub(sess.ConnectedAt) > s.noShareTimeout {
 			stale = append(stale, sess)
 		}
 	}
@@ -1146,8 +1084,8 @@ func (s *Server) sweepNoShareSessions() {
 
 	for _, sess := range stale {
 		addr := sess.Identity().Address
-		s.logger.Printf("direct: disconnecting session %s (address %s): no share submitted within %s of connecting", sess.sessionID, addr, s.noShareTimeout)
-		_ = sess.mc.Close(fmt.Sprintf("no share submitted within %s of connecting", s.noShareTimeout))
+		s.logger.Printf("direct: disconnecting session %s (address %s): no share submitted within %s of connecting", sess.SessionID, addr, s.noShareTimeout)
+		_ = sess.MC.Close(fmt.Sprintf("no share submitted within %s of connecting", s.noShareTimeout))
 		s.recordConnectionError(connErrorNoShareTimeout)
 	}
 }
@@ -1256,7 +1194,7 @@ func (s *Server) recordTransportSuccess(kind string) {
 // resolveMoneroBlockHash resolves the REAL, canonical Monero block
 // hash at height via this Server's configured moneroHeaderResolver --
 // a real get_block_header_by_height call against the same monerod
-// this leaf's own solo.MoneroNodeClient already talks to (see
+// this leaf's own jobs.MoneroNodeClient already talks to (see
 // ServerConfig.MonerodURL and monero_hash.go).
 //
 // NO LONGER CALLED FROM session.go's handleSubmit HOT PATH. This was
@@ -1269,7 +1207,7 @@ func (s *Server) recordTransportSuccess(kind string) {
 //     monerod rpc error -2, "Requested block height: X greater than
 //     current top block height: X-1" -- and lost 150 of 152 real block
 //     finds in one 2-hour test. The first fix for this replaced this
-//     call with a LOCAL hash computation (solo.MoneroCandidate.
+//     call with a LOCAL hash computation (jobs.MoneroCandidate.
 //     BlockHash) -- but that local computation was itself CONFIRMED
 //     WRONG by further live testing (the computed hash did not match
 //     the real chain's own reported hash at the same height) and has
@@ -1281,7 +1219,7 @@ func (s *Server) recordTransportSuccess(kind string) {
 //     present since monero-project/monero commit
 //     e8cac61f4b9a662cbc1b00e46d1f9a3dd991c5f0). handleSubmit's
 //     ALGO_RXM case now sources the real block hash from THAT SAME
-//     submit_block response instead (see solo.MoneroNodeClient.
+//     submit_block response instead (see jobs.MoneroNodeClient.
 //     SubmitBlockWithID/SubmitBlockAuxChains and
 //     solo.moneroSubmitBlockAuxResult.BlockID's own doc comment for
 //     the full derivation/citations).
@@ -1357,7 +1295,7 @@ func (s *Server) recordTemplateDistribution(source string, seconds float64, mine
 // and pushing it a freshly (re-)generated job so it never keeps
 // working a job for a tip that has already moved.
 //
-// source (solo.TemplateSourceLocal/solo.TemplateSourceRelay, threaded
+// source (jobs.TemplateSourceLocal/jobs.TemplateSourceRelay, threaded
 // straight through from JobManager.InvalidateAll -- see that method's
 // and job.go's TemplateSource* consts' own doc comments) identifies
 // WHICH real event triggered this pass: this leaf's own upstream
@@ -1380,7 +1318,7 @@ func (s *Server) recordTemplateDistribution(source string, seconds float64, mine
 // in (originally tipPollLoop's own, via InvalidateAll -> notify ->
 // debouncedInvalidateAndRepushJobs -- see repushPool's own doc comment
 // for that half of the fix, which gets THIS call itself off that
-// goroutine). Because a cache invalidation wipes solo.JobManager's
+// goroutine). Because a cache invalidation wipes jobs.JobManager's
 // ENTIRE per-session map and every session has a unique job-cache
 // key,
 // JobForSessionAtDifficulty below is a guaranteed cache MISS for every
@@ -1394,7 +1332,7 @@ func (s *Server) recordTemplateDistribution(source string, seconds float64, mine
 // making ~20k sequential synchronous network calls), independent of
 // the leak. Fixed by fanning the per-session work out across up to
 // repushFanoutConcurrency goroutines at once (bounded
-// semaphore-gated sync.WaitGroup, not solo.AsyncValidationPool --
+// semaphore-gated sync.WaitGroup, not workpool.AsyncValidationPool --
 // see that const's own doc comment for why this shape fits better
 // here), waiting for the WHOLE batch to genuinely finish before
 // recordTemplateDistribution fires -- so the metric this incident is
@@ -1405,6 +1343,10 @@ func (s *Server) recordTemplateDistribution(source string, seconds float64, mine
 // pushed is now an atomic.Int64 since multiple goroutines increment
 // it concurrently.
 func (s *Server) invalidateAndRepushJobs(source string) {
+	s.invalidateAndRepushJobsAtHeight(source, false)
+}
+
+func (s *Server) invalidateAndRepushJobsAtHeight(source string, isHeightIncrease bool) {
 	start := time.Now()
 	s.mu.RLock()
 	sessions := make([]*Session, 0, len(s.sessions))
@@ -1417,7 +1359,7 @@ func (s *Server) invalidateAndRepushJobs(source string) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, repushFanoutConcurrency)
 	for _, sess := range sessions {
-		if !sess.loggedIn.Load() {
+		if !sess.LoggedIn.Load() {
 			continue
 		}
 		sess := sess
@@ -1426,22 +1368,14 @@ func (s *Server) invalidateAndRepushJobs(source string) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			job, err := s.jobManager.JobForSessionAtDifficulty(context.Background(), sess.JobKey(), sess.currentDifficulty.Load())
+
+			sent, err := sess.DeliverJob(context.Background(), stratum.RepushKind(isHeightIncrease), nil)
 			if err != nil {
-				s.logger.Printf("direct: failed to regenerate job for session %s (job_key %s) after cache invalidation: %v", sess.sessionID, sess.JobKey(), err)
-				return
+				s.logger.Printf("direct: failed to regenerate job for session %s (job_key %s) after cache invalidation: %v", sess.SessionID, sess.JobKey(), err)
 			}
-			// BUG FIX (Alex, live production report: "we're sending
-			// duplicate jobs down the wire to RXT") -- mirrors
-			// solo.Server.invalidateAndRepushJobs' identical fix
-			// exactly; see that function's doc comment and
-			// Session.alreadyDelivered for the real legacy reference
-			// this ports.
-			if sess.alreadyDelivered(job) {
-				return
+			if sent {
+				pushed.Add(1)
 			}
-			sess.pushJob(job)
-			pushed.Add(1)
 		}()
 	}
 	wg.Wait()
@@ -1453,7 +1387,7 @@ func (s *Server) invalidateAndRepushJobs(source string) {
 // independent GetBlockTemplate HTTP round trip on a cache miss -- see
 // that method's own doc comment) may be genuinely in flight
 // simultaneously. A plain semaphore-gated sync.WaitGroup is used
-// instead of reusing solo.AsyncValidationPool (unlike jobFetchPool/
+// instead of reusing workpool.AsyncValidationPool (unlike jobFetchPool/
 // repushPool/randomxPool/forwardPool) because this is a one-shot fan-
 // out over a single batch whose size varies every call
 // (len(s.sessions)), not a long-lived queue independently fed by many
@@ -1487,14 +1421,18 @@ const repushFanoutConcurrency = 64
 // case the pool's single worker is already busy AND its queue is
 // also genuinely full, this logs clearly rather than silently
 // dropping the invalidation notice with no trace at all.
-func (s *Server) dispatchRepush(source string) {
-	if ok := s.repushPool.TrySubmit(func() { s.invalidateAndRepushJobs(source) }); !ok {
+func (s *Server) dispatchRepush(source string, isHeightIncrease bool) {
+
+	if ok := s.repushPool.TrySubmit(func() {
+
+		s.invalidateAndRepushJobsAtHeight(source, isHeightIncrease)
+	}); !ok {
 		s.logger.Printf("direct: repushPool saturated or shutting down -- dropped a %q template-cache-invalidation repush notice (tip detection and other sessions are unaffected, but connected miners will not receive an updated job from this particular notification)", source)
 	}
 }
 
 // debouncedInvalidateAndRepushJobs is the ACTUAL callback registered
-// with solo.JobManager.Subscribe (see NewServer) -- it decides
+// with jobs.JobManager.Subscribe (see NewServer) -- it decides
 // whether/when to call the real, miner-visible
 // invalidateAndRepushJobs, per this feature's own brief
 // (feat/equal-height-push-debounce):
@@ -1504,27 +1442,27 @@ func (s *Server) dispatchRepush(source string) {
 //     immediately -- no debounce, ever. An old-height job is actively
 //     stale, not just suboptimal.
 //  2. A same-height "improvement" (the currently-tracked-best
-//     template, per solo.JobManager.CurrentBest, getting a larger
+//     template, per jobs.JobManager.CurrentBest, getting a larger
 //     size at the SAME height as what was last actually repushed) is
 //     debounced to at most once every equalHeightRepushDebounce.
 //     Further same-height notifications arriving inside that window
 //     are buffered/coalesced (this only remembers that a repush is
 //     owed, not any particular size -- see pendingRepush's own doc
 //     comment) and a single repush fires once the window elapses,
-//     using whatever solo.JobManager's ACTUAL current state is at
+//     using whatever jobs.JobManager's ACTUAL current state is at
 //     that moment (CurrentBest is re-read fresh when the timer
 //     fires, never a stale snapshot from when buffering started).
 //
 // This debounce governs ONLY whether/when Server calls its own real
 // invalidateAndRepushJobs (the miner-visible repush). It never
-// touches solo.JobManager's own per-xn cache content/timing and never
-// affects the relay broadcast path (solo.JobManager.tipPollLoop's
+// touches jobs.JobManager's own per-xn cache content/timing and never
+// affects the relay broadcast path (jobs.JobManager.tipPollLoop's
 // publishTemplateForJob call) at all -- those keep firing exactly as
 // already merged, unconditionally and immediately, regardless of any
 // state tracked here.
 //
 // DECOUPLING FIX (brief2.md): this function itself runs synchronously
-// on whichever goroutine solo.JobManager.notify called it from --
+// on whichever goroutine jobs.JobManager.notify called it from --
 // tipPollLoop's own, for the common genuine-height-increase case (see
 // repushPool's own doc comment for the full incident). Every branch
 // below that used to call s.invalidateAndRepushJobs(source) directly
@@ -1539,8 +1477,11 @@ func (s *Server) debouncedInvalidateAndRepushJobs(source string) {
 		// Defensive: should not happen once a subscription has fired
 		// (setBest is always called before notify -- see job.go's
 		// InvalidateAll/adoptRelayedJob), but don't block a real
-		// repush on this being true.
-		s.dispatchRepush(source)
+		// repush on this being true. isHeightIncrease=true for the
+		// same reason: an unknown-provenance invalidation must never
+		// be silently held back by a per-session unsolicited-push
+		// floor either (see dispatchRepush's doc comment).
+		s.dispatchRepush(source, true)
 		return
 	}
 
@@ -1560,7 +1501,11 @@ func (s *Server) debouncedInvalidateAndRepushJobs(source string) {
 		s.lastRepushAt = time.Now()
 		s.lastRepushSet = true
 		s.repushMu.Unlock()
-		s.dispatchRepush(source)
+		// isHeightIncrease=true: this is THE genuine-new-height case
+		// ("no debounce, ever" above), so no session's own
+		// unsolicited-push floor may delay or skip it -- a job at a
+		// superseded height is actively wrong, not merely redundant.
+		s.dispatchRepush(source, true)
 		return
 	}
 
@@ -1576,7 +1521,12 @@ func (s *Server) debouncedInvalidateAndRepushJobs(source string) {
 	if time.Since(s.lastRepushAt) >= equalHeightRepushDebounce {
 		s.lastRepushAt = time.Now()
 		s.repushMu.Unlock()
-		s.dispatchRepush(source)
+		// Same-height (or the defensive lower-height) case: a
+		// per-session unsolicited-push floor DOES apply here -- a
+		// session already caught up to its last delivered job gains
+		// nothing from a same-height repush landing milliseconds
+		// after its own vardiff retarget already pushed.
+		s.dispatchRepush(source, false)
 		return
 	}
 
@@ -1618,12 +1568,17 @@ func (s *Server) firePendingRepush() {
 	s.pendingRepushSource = ""
 	s.lastRepushAt = time.Now()
 	s.repushMu.Unlock()
-	s.dispatchRepush(source)
+	// A buffered/coalesced repush is by construction a SAME-HEIGHT
+	// one (the genuine-height-increase branch of
+	// debouncedInvalidateAndRepushJobs discards any pending buffer
+	// instead of ever reaching here), so isHeightIncrease=false: the
+	// per-session unsolicited-push floor applies.
+	s.dispatchRepush(source, false)
 }
 
 // Serve accepts miner connections on ln, structurally identical to
 // solo.Server.Serve.
-func (s *Server) Serve(ctx context.Context, ln net.Listener, port solo.PortConfig) error {
+func (s *Server) Serve(ctx context.Context, ln net.Listener, port stratum.PortConfig) error {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -1664,17 +1619,17 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, startingDifficul
 	s.sessions[mc.ID()] = session
 	s.mu.Unlock()
 
-	s.debugLogger.Debugf("direct: connection accepted: session=%s remote=%s starting_difficulty=%d", session.sessionID, conn.RemoteAddr(), startingDifficulty)
+	s.debugLogger.Debugf("direct: connection accepted: session=%s remote=%s starting_difficulty=%d", session.SessionID, conn.RemoteAddr(), startingDifficulty)
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.sessions, mc.ID())
 		s.mu.Unlock()
-		s.debugLogger.Debugf("direct: connection closed: session=%s remote=%s", session.sessionID, conn.RemoteAddr())
+		s.debugLogger.Debugf("direct: connection closed: session=%s remote=%s", session.SessionID, conn.RemoteAddr())
 		_ = mc.Close("session ended")
 	}()
 
-	go session.runVardiffLoop(mc.Context())
+	go session.RunVardiffLoop(mc.Context())
 	session.Run(mc.Context())
 }
 
@@ -1815,7 +1770,7 @@ func unmarshalBlockFromRelay(data []byte) (*tari_generated.Block, error) {
 // Shutdown unsubscribes from job updates and the relay, closes the
 // multi-node submitter's connections, stops this Server's RandomX-
 // family async validation worker pool, forwardPool, jobFetchPool,
-// repushPool (see solo.AsyncValidationPool.Stop — blocks until every
+// repushPool (see workpool.AsyncValidationPool.Stop — blocks until every
 // in-flight job on each pool finishes), the no-share-timeout sweep
 // goroutine (see stopNoShareSweep, a no-op if it was never started),
 // and — if metrics are enabled — the per-second rate trackers'

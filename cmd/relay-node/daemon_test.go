@@ -19,8 +19,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -59,7 +59,7 @@ func startEmbeddedNATSServer(t *testing.T) (url string, shutdown func()) {
 
 // realMoneroFixtureBlobHex/syntheticMoneroTestnetAddress/
 // mockMoneroGetBlockTemplateServer are deliberately duplicated from
-// internal/leaflib/solo/monero_node_test.go's identical
+// internal/leaflib/jobs/monero_node_test.go's identical
 // realFixtureBlobHex/syntheticTestnetAddress/
 // mockGetBlockTemplateServer helpers -- this repo's own established
 // convention (see solo/node.go's convertRawTemplateBlobToHashingBlob
@@ -85,7 +85,7 @@ const syntheticMoneroTestnetAddress = "9tvbsnp9XjUNeDkhsC9JQ7Eh8naZeS6YNFsMbi1oa
 // whose /json_rpc get_block_template response carries a real,
 // well-formed fixture template (realMoneroFixtureBlobHex, a fixed
 // reserved_offset of 10 which fits within the fixture's 76-byte
-// length) -- enough for a real *solo.MoneroNodeClient.GetBlockTemplate
+// length) -- enough for a real *jobs.MoneroNodeClient.GetBlockTemplate
 // call to succeed end to end.
 func mockMoneroGetBlockTemplateServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -107,10 +107,10 @@ func mockMoneroGetBlockTemplateServer(t *testing.T) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-// mockNodeClient is a solo.NodeClient test double -- no real GRPC/RPC
+// mockNodeClient is a jobs.NodeClient test double -- no real GRPC/RPC
 // connection, deterministic behavior, real call counters so tests can
 // assert exactly how many times each method was invoked. Mirrors
-// internal/leaflib/solo/job_test.go's own fakeNodeClient convention
+// internal/leaflib/jobs/job_test.go's own fakeNodeClient convention
 // (a mocked NodeClient injected via the interface, never a real
 // network call) at a level of simplicity relay-node's own tests need.
 type mockNodeClient struct {
@@ -119,7 +119,7 @@ type mockNodeClient struct {
 	height    uint64
 	heightErr error
 
-	job    *solo.Job
+	job    *jobs.Job
 	jobErr error
 
 	// relayTemplateData/relayTemplateErr control TemplateBytesForRelay's
@@ -128,7 +128,7 @@ type mockNodeClient struct {
 	// d.Node.TemplateBytesForRelay(job), exactly like leaf-direct's
 	// own solo/job.go), so this mock double needs a real, controllable
 	// implementation rather than the old always-error stub. Both zero
-	// values (nil, nil) mirror solo.NodeClient.TemplateBytesForRelay's
+	// values (nil, nil) mirror jobs.NodeClient.TemplateBytesForRelay's
 	// own documented "cannot serialize for a benign reason" contract.
 	relayTemplateData []byte
 	relayTemplateErr  error
@@ -153,7 +153,7 @@ func (m *mockNodeClient) setHeight(h uint64) {
 	m.height = h
 }
 
-func (m *mockNodeClient) GetBlockTemplate(_ context.Context, _ string, _ poolpb.Algo) (*solo.Job, error) {
+func (m *mockNodeClient) GetBlockTemplate(_ context.Context, _ string, _ poolpb.Algo) (*jobs.Job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.getBlockTemplateCalls++
@@ -163,7 +163,7 @@ func (m *mockNodeClient) GetBlockTemplate(_ context.Context, _ string, _ poolpb.
 	return m.job, nil
 }
 
-func (m *mockNodeClient) BuildCandidateBlock(_ *solo.Job, _ uint64, _ solo.SubmitProof) (uint64, any, error) {
+func (m *mockNodeClient) BuildCandidateBlock(_ *jobs.Job, _ uint64, _ jobs.SubmitProof) (uint64, any, error) {
 	return 0, nil, errors.New("mockNodeClient: BuildCandidateBlock not used by relay-node")
 }
 
@@ -175,21 +175,21 @@ func (m *mockNodeClient) SubmitBlock(_ context.Context, candidate any) error {
 	return m.submitErr
 }
 
-// JobFromTemplateBytes implements solo.NodeClient -- relay-node itself
+// JobFromTemplateBytes implements jobs.NodeClient -- relay-node itself
 // never calls this (it only PUBLISHES template bytes, it never ADOPTS
 // a relayed template the way leaf-direct's JobManager does), so this
-// is a simple, clearly-unused stub, mirroring solo.GRPCNodeClient's
+// is a simple, clearly-unused stub, mirroring jobs.GRPCNodeClient's
 // own "not supported" stub convention.
-func (m *mockNodeClient) JobFromTemplateBytes(_ []byte, _ poolpb.Algo) (*solo.Job, error) {
+func (m *mockNodeClient) JobFromTemplateBytes(_ []byte, _ poolpb.Algo) (*jobs.Job, error) {
 	return nil, errors.New("mockNodeClient: JobFromTemplateBytes not used by relay-node")
 }
 
-// TemplateBytesForRelay implements solo.NodeClient -- as of this fix,
+// TemplateBytesForRelay implements jobs.NodeClient -- as of this fix,
 // templateDataForJob's Monero-family branch genuinely calls this (see
 // daemon.go), so, unlike JobFromTemplateBytes above, this is a real,
 // test-controllable double, not an unused stub. See
 // relayTemplateData/relayTemplateErr's own doc comment above.
-func (m *mockNodeClient) TemplateBytesForRelay(_ *solo.Job) ([]byte, error) {
+func (m *mockNodeClient) TemplateBytesForRelay(_ *jobs.Job) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.relayTemplateErr != nil {
@@ -204,13 +204,13 @@ func (m *mockNodeClient) callCounts() (tip, template, submit int) {
 	return m.getTipInfoCalls, m.getBlockTemplateCalls, m.submitBlockCalls
 }
 
-// newTariJob builds a minimal-but-real solo.Job for a Tari algo,
+// newTariJob builds a minimal-but-real jobs.Job for a Tari algo,
 // carrying a real (if sparsely populated) *tari_generated.GetNewBlockResult
-// as TemplateData -- exactly the shape solo.GRPCNodeClient's own
+// as TemplateData -- exactly the shape jobs.GRPCNodeClient's own
 // tariJobFromResult produces (node.go), which is what
 // templateDataForJob's Tari branch type-asserts for.
-func newTariJob(height uint64) *solo.Job {
-	return &solo.Job{
+func newTariJob(height uint64) *jobs.Job {
+	return &jobs.Job{
 		Height:    height,
 		Algo:      poolpb.Algo_ALGO_SHA3X,
 		BlockHash: []byte{0xaa, 0xbb},
@@ -224,17 +224,17 @@ func newTariJob(height uint64) *solo.Job {
 	}
 }
 
-// newMoneroJob builds a minimal-but-real solo.Job for a Monero-family
+// newMoneroJob builds a minimal-but-real jobs.Job for a Monero-family
 // algo, carrying a real, non-empty RawTemplateBlob -- exactly the
-// exported field solo.MoneroNodeClient.GetBlockTemplate populates
+// exported field jobs.MoneroNodeClient.GetBlockTemplate populates
 // (monero_node.go). Used only by tests that don't care about the
 // EXACT bytes templateDataForJob's Monero branch publishes (that
 // branch now delegates entirely to node.TemplateBytesForRelay(job) --
 // see TestTemplateDataForJob_Monero* below, and
 // TestTemplateDataForJob_MoneroRealNodeClientRoundTrip for the real,
 // cross-component wire-compatibility regression test).
-func newMoneroJob(height uint64) *solo.Job {
-	return &solo.Job{
+func newMoneroJob(height uint64) *jobs.Job {
+	return &jobs.Job{
 		Height:          height,
 		Algo:            poolpb.Algo_ALGO_XMR,
 		BlockHash:       []byte{0xcc, 0xdd},
@@ -250,7 +250,7 @@ func newMoneroJob(height uint64) *solo.Job {
 // TemplateBytesForRelay would fail/panic if called proves the Tari
 // branch never calls it (see daemon.go's templateDataForJob doc
 // comment for why: -coin=tari's real NodeClient,
-// *solo.GRPCNodeClient, hard-errors on that call).
+// *jobs.GRPCNodeClient, hard-errors on that call).
 func TestTemplateDataForJob_Tari(t *testing.T) {
 	job := newTariJob(100)
 	node := &mockNodeClient{relayTemplateErr: errors.New("TestTemplateDataForJob_Tari: TemplateBytesForRelay must not be called for a Tari job")}
@@ -275,7 +275,7 @@ func TestTemplateDataForJob_Tari(t *testing.T) {
 // job.RawTemplateBlob -- it delegates entirely to
 // node.TemplateBytesForRelay(job) and returns exactly what that call
 // returns, byte for byte. Real end-to-end wire compatibility with
-// solo.MoneroNodeClient.JobFromTemplateBytes is separately covered by
+// jobs.MoneroNodeClient.JobFromTemplateBytes is separately covered by
 // TestTemplateDataForJob_MoneroRealNodeClientRoundTrip below.
 func TestTemplateDataForJob_Monero(t *testing.T) {
 	job := newMoneroJob(200)
@@ -317,13 +317,13 @@ func TestTemplateDataForJob_MoneroEmptyData(t *testing.T) {
 
 // TestTemplateDataForJob_MoneroRealNodeClientRoundTrip is the real,
 // cross-component wire-compatibility regression test this bug
-// represents (see BRIEF.md): a real *solo.Job produced by a real
-// *solo.MoneroNodeClient.GetBlockTemplate call (against a mocked
+// represents (see BRIEF.md): a real *jobs.Job produced by a real
+// *jobs.MoneroNodeClient.GetBlockTemplate call (against a mocked
 // monerod, via mockMoneroGetBlockTemplateServer) is encoded through
 // templateDataForJob's Monero-family branch -- the EXACT function
 // relay-node's own publishTemplateForHeight calls -- and the
 // resulting bytes are fed straight into a DIFFERENT
-// *solo.MoneroNodeClient's JobFromTemplateBytes, simulating a
+// *jobs.MoneroNodeClient's JobFromTemplateBytes, simulating a
 // genuinely separate leaf-direct-Monero process receiving this
 // relay-node instance's published template over the shared NATS
 // subject. Before this fix, templateDataForJob published
@@ -346,7 +346,7 @@ func TestTemplateDataForJob_MoneroRealNodeClientRoundTrip(t *testing.T) {
 	// byte-equality assertions meaningful for every field other than
 	// that stamp.
 	sameInstanceID := [4]byte{0x11, 0x22, 0x33, 0x44}
-	sendingNode := solo.NewMoneroNodeClient(srv.URL)
+	sendingNode := jobs.NewMoneroNodeClient(srv.URL)
 	sendingNode.SetInstanceID(sameInstanceID)
 	originalJob, err := sendingNode.GetBlockTemplate(context.Background(), syntheticMoneroTestnetAddress, poolpb.Algo_ALGO_RXM)
 	if err != nil {
@@ -365,11 +365,11 @@ func TestTemplateDataForJob_MoneroRealNodeClientRoundTrip(t *testing.T) {
 	// state, no baseURL even configured -- simulating a sibling
 	// leaf-direct-Monero process receiving this relay-node instance's
 	// published bytes over NATS.
-	receivingNode := solo.NewMoneroNodeClient("")
+	receivingNode := jobs.NewMoneroNodeClient("")
 	receivingNode.SetInstanceID(sameInstanceID)
 	reconstructedJob, err := receivingNode.JobFromTemplateBytes(data, poolpb.Algo_ALGO_RXM)
 	if err != nil {
-		t.Fatalf("JobFromTemplateBytes: %v (relay-node's published bytes must be decodable by solo.MoneroNodeClient.JobFromTemplateBytes -- this is the exact regression this fix addresses)", err)
+		t.Fatalf("JobFromTemplateBytes: %v (relay-node's published bytes must be decodable by jobs.MoneroNodeClient.JobFromTemplateBytes -- this is the exact regression this fix addresses)", err)
 	}
 	if reconstructedJob == nil {
 		t.Fatal("JobFromTemplateBytes returned a nil job with a nil error")
@@ -600,7 +600,7 @@ func TestHandleFoundBlock_MismatchedNetworkSkips(t *testing.T) {
 // follow-up fix's own required regression test: a genuinely MATCHING
 // Monero-family Algo/Network relay message now DOES trigger a real
 // local resubmission, decoding BlockMessage.BlockData straight back
-// into a *solo.MoneroCandidate (see handleFoundBlock's own doc
+// into a *jobs.MoneroCandidate (see handleFoundBlock's own doc
 // comment -- this mirrors internal/leaflib/direct/session.go's
 // producer side exactly: BlockData is the raw, already-nonce-patched
 // TemplateBlob bytes, no proto marshal step involved).
@@ -616,9 +616,9 @@ func TestHandleFoundBlock_MatchingMoneroAlgoNetworkSubmits(t *testing.T) {
 	if _, _, submits := node.callCounts(); submits != 1 {
 		t.Fatalf("expected exactly 1 SubmitBlock call for a matching Monero-family Algo/Network message, got %d", submits)
 	}
-	got, ok := node.lastSubmitCandidate.(*solo.MoneroCandidate)
+	got, ok := node.lastSubmitCandidate.(*jobs.MoneroCandidate)
 	if !ok {
-		t.Fatalf("SubmitBlock candidate type = %T, want *solo.MoneroCandidate", node.lastSubmitCandidate)
+		t.Fatalf("SubmitBlock candidate type = %T, want *jobs.MoneroCandidate", node.lastSubmitCandidate)
 	}
 	if !bytes.Equal(got.TemplateBlob, wantBlob) {
 		t.Fatalf("decoded candidate TemplateBlob = %x, want %x", got.TemplateBlob, wantBlob)

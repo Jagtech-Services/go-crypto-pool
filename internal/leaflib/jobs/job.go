@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"context"
@@ -15,80 +15,17 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/moneroblob"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/relay"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
-// Job is one refreshed unit of mineable work: a real Tari SHA3X block
-// template (with a coinbase already attached paying the leaf's solo
-// payout address) plus the static difficulty miners must meet for a
-// "share" to count, and the real network target difficulty a share must
-// meet to actually BE a full block (at which point SubmitBlock is
-// called for real).
-//
-// IMPORTANT (see this package's per-session extranonce (xn) support,
-// added after a real production crash — the graxil GPU miner panicked
-// on a missing "xn" field, and the maintainer clarified that "solo"
-// means "single payout address", NOT "single miner": any number of
-// miners can point at a solo leaf). There is NOT one global Job shared
-// by every connected miner. JobManager maintains one
-// independently-generated Job PER SESSION (see JobManager.perSession
-// below) so that miners search genuinely different, non-overlapping
-// hash spaces — ported from go-tari-sha3x-solo-stratum's
-// subsystems/blockTemplateCache/blockTemplate.go (GetBlockSha3 +
-// GetBlockWithXN) and subsystems/poolStratum/miner.go (needsXN/xn
-// assignment at connection-init, getJob/SendNewJob, the submit-time xn
-// prefix check).
-//
-// CACHE KEY: PER SESSION, NOT PER xn (real correctness fix,
-// maintainer-confirmed — see leaflib.NewJobCacheKey's doc comment for
-// the full root cause). The legacy reference keyed this cache off the
-// session's own 2-byte extranonce (xn), and so did this package until
-// that was found to be a genuine bug: xn is only 65,536 possible
-// values, so two UNRELATED sessions drawing the same xn were handed
-// the SAME *Job object by reference — same job.ID, same template
-// bytes, and the same usedNonces map — instead of each getting its
-// own freshly minted job. Every entry here is now keyed by a
-// per-session job-cache key that is unique BY CONSTRUCTION
-// (leaflib.NewJobCacheKey, a monotonic counter, not a random draw).
-// xn keeps its original — and only — wire-protocol role: the
-// SHA3X/C29 submit-time nonce-prefix check in session.go's
-// handleSubmit. It is no longer an identity or a cache key anywhere.
-//
-// This is NOT Bitcoin-style nonce-range slicing. It's a genuinely
-// distinct-block-template split: NodeClient.GetBlockTemplate (node.go)
-// already appends a fresh, randomly-generated 8-byte nonce buffer to
-// the coinbase-extra field on every call (mirroring the legacy
-// GetBlockSha3's `binary.LittleEndian.PutUint64(buf, rand.Uint64())`
-// coinbase-extra randomization), so calling it once per newly-seen
-// session already yields a block whose MergeMiningHash pre-image
-// genuinely differs from every other session's template, even at the
-// same height — see node.go's GetBlockTemplate doc comment. What
-// JobManager adds here is the per-session CACHING/reuse behavior on
-// top of that: a given session keeps getting served the SAME Job on
-// repeat requests (consistent job_id across getjob calls, matching the
-// legacy GetBlockWithXN's "this requester already claimed a cached
-// template" behavior) until the whole cache is invalidated by tip
-// movement.
+// Job is one session's work, including the template, the share difficulty,
+// and the network target. The cache key identifies the session separately
+// from the short extranonce used for wire-level nonce checks. A difficulty
+// change preserves the work ID and nonce history until the next template.
 type Job struct {
-	// ID is the real miner-facing job_id: a purely random, opaque
-	// wire token (see node.go's tariJobFromResult / monero_node.go's
-	// GetBlockTemplate, both of which mint this via newRandomHexID).
-	// This is what goes on the wire in JobPayload.JobID and what
-	// miners echo back in SubmitRequest.JobID — nothing about its
-	// VALUE is protocol-meaningful, and it must NEVER be derived from
-	// BlockHash/prevHash/height/any other template content: a
-	// content-derived ID was confirmed, in real production, to
-	// collide across two genuinely different templates (see
-	// monero_node.go's GetBlockTemplate doc comment for the full
-	// incident writeup) while ALSO providing zero real
-	// collision-avoidance benefit even when it happened not to
-	// collide, since RestampDifficulty (below) deliberately reuses
-	// the SAME ID for the SAME template on purpose whenever only
-	// StaticDifficulty changes. This field previously held the first
-	// 16 hex characters of hex(BlockHash) — ported from
-	// go-tari-sha3x-solo-stratum's minerTracking.GetJobJSON
-	// (fmt.Sprintf("%x", job.BlockResult.BlockHash)[0:16]) — that
-	// content-derived scheme is what was replaced.
+	// ID is an opaque random token. Deriving it from height or a block
+	// hash could assign the same ID to different miners' templates.
 	ID     string
 	Height uint64
 
@@ -219,7 +156,7 @@ type Job struct {
 
 	// RawTemplateBlob is the real, RAW, UNCONVERTED Monero
 	// blocktemplate_blob bytes for this job (monero_node.go's
-	// moneroTemplateData.TemplateBlob, duplicated here so
+	// MoneroTemplateData.TemplateBlob, duplicated here so
 	// session.go's jobPayload can reach it without a cross-package
 	// type assertion into the opaque TemplateData field — see that
 	// field's own doc comment on why algo-specific NodeClient
@@ -238,19 +175,25 @@ type Job struct {
 
 	CreatedAt time.Time
 
-	// nonceMu/usedNonces implement per-job used-nonce tracking, ported
-	// from go-tari-sha3x-solo-stratum's MinerJob.UsedNonces/NonceMutex
-	// (minerTracking/structs.go) — a miner replaying the same nonce
-	// twice must not be credited twice. Since every SESSION now gets
-	// its own distinct Job (see type doc comment), this is naturally
-	// per-session too: two different miners can legitimately use the
-	// "same" raw nonce value against their own independent templates
-	// without colliding. That per-session guarantee is exactly what
-	// the former xn-keyed cache silently broke on an xn collision
-	// (two unrelated sessions sharing one Job, and therefore ONE
-	// usedNonces map) — see leaflib.NewJobCacheKey.
-	nonceMu    sync.Mutex
-	usedNonces map[uint64]struct{}
+	// Restamping changes a target, but still describes the same work.
+	// The pointer also allows a zero-value Job to be used concurrently.
+	nonces atomic.Pointer[nonceHistory]
+}
+
+type nonceHistory struct {
+	mu   sync.Mutex
+	used map[uint64]struct{}
+}
+
+func (j *Job) nonceHistory() *nonceHistory {
+	if h := j.nonces.Load(); h != nil {
+		return h
+	}
+	h := &nonceHistory{used: make(map[uint64]struct{})}
+	if j.nonces.CompareAndSwap(nil, h) {
+		return h
+	}
+	return j.nonces.Load()
 }
 
 // MarkNonceUsed records nonce as spent against this job and reports
@@ -268,18 +211,13 @@ type Job struct {
 // treated identically to a replay by every existing caller: neither
 // case is worth crediting).
 func (j *Job) MarkNonceUsed(nonce uint64) (firstUse bool) {
-	j.nonceMu.Lock()
-	defer j.nonceMu.Unlock()
-	if j.usedNonces == nil {
-		j.usedNonces = make(map[uint64]struct{})
-	}
-	if _, seen := j.usedNonces[nonce]; seen {
+	h := j.nonceHistory()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, seen := h.used[nonce]; seen || len(h.used) >= maxTrackedNoncesPerJob {
 		return false
 	}
-	if len(j.usedNonces) >= maxTrackedNoncesPerJob {
-		return false
-	}
-	j.usedNonces[nonce] = struct{}{}
+	h.used[nonce] = struct{}{}
 	return true
 }
 
@@ -442,6 +380,10 @@ type JobManager struct {
 	cfg JobManagerConfig
 
 	mu sync.RWMutex
+	// Each replacement of the cache advances this generation under mu.
+	// RPCs and job derivation run outside mu, then publish conditionally.
+	generation uint64
+
 	// perSession maps a session's own job-cache key
 	// (leaflib.NewJobCacheKey -- see that function's doc comment, and
 	// Job's, for why this is NOT keyed by the session's 2-byte xn)
@@ -477,138 +419,18 @@ type JobManager struct {
 	bestSize   int
 	bestSet    bool
 
-	// sharedTemplate is the ONE most-recently-established block
-	// template (from EITHER a local jm.cfg.Node.GetBlockTemplate
-	// fetch or a successfully-adopted relay message) that every
-	// session's own per-session Job is DERIVED from, for the algos
-	// usesSharedTemplate covers -- see that method's doc comment for
-	// the exact per-algo scope and the real reasoning behind it, and
-	// jobForSessionFromSharedTemplate for the derivation itself.
-	//
-	// WHY THIS FIELD EXISTS (real, live-confirmed production
-	// incident, sxmr-phx-dump, ~13,500 simultaneously-reconnecting
-	// miners): jobForSession used to call GetBlockTemplate on ANY
-	// per-session cache miss. genLocks (below) correctly collapsed
-	// concurrent first-requests for the SAME session into one fetch,
-	// but every DIFFERENT session still got its OWN independent
-	// daemon round trip -- and since a session's job-cache key is
-	// minted fresh per connection (leaflib.NewJobCacheKey, an
-	// identifier with ZERO cryptographic meaning to the underlying
-	// template), a mass reconnect meant one real daemon RPC per
-	// session for the exact same chain tip. The leaf logged the SAME height's "new block
-	// template fetched" line 41,783 times in a 90-second window, the
-	// upstream minotari_merge_mining_proxy started returning
-	// `rpc error -32603: Internal error` under the load, and 21-40%
-	// of submitted shares were rejected as stale/expired (while
-	// genuine cryptographic-validation failures stayed negligible at
-	// ~0.15% of accepted shares -- confirming those rejections were
-	// jobs being invalidated out from under miners, NOT a validation
-	// bug). The same bug fired again on EVERY genuine tip change, not
-	// just at cold start, via direct.Server.invalidateAndRepushJobs'
-	// per-session fan-out.
-	//
-	// This mirrors the proven legacy nodejs-pool-sxmr reference this
-	// leaf replaces (lib/pool.js): ONE shared `activeBlockTemplate`
-	// global, refreshed once per real tip change
-	// (newBlockTemplate(template)), with every miner's own job
-	// DERIVED by reading fields off that one shared object
-	// (getJob(): height/reserved_offset/client_nonce_offset/
-	// client_pool_offset/seed_hash all read straight off
-	// activeBlockTemplate, zero per-miner daemon calls).
-	//
-	// nil means "no shared template established yet" -- either a
-	// genuine first-ever cold start, or the state immediately after
-	// an unseeded InvalidateAll. Guarded by jm.mu like every other
-	// field in this block; read via sharedTemplateSnapshot, written
-	// via setSharedTemplate/invalidateAll's own seed parameter. This
-	// is deliberately a template-shaped *Job rather than a new
-	// parallel type: it IS exactly what NodeClient.GetBlockTemplate/
-	// NodeClient.JobFromTemplateBytes already return, so no
-	// bytes-to-fields bookkeeping is duplicated anywhere.
-	sharedTemplate *Job
-
-	// sharedTemplateGen is THIS shared template generation's own
-	// derivation state -- most importantly its extraNonce counter,
-	// the real, direct port of the legacy
-	// nodejs-pool reference's per-BlockTemplate `this.extraNonce`
-	// (lib/coins/xmr.js, BlockTemplate):
-	//
-	//	this.extraNonce = 0;
-	//	this.nextBlob = function () {
-	//	    // Write a 32 bit integer, big-endian style to the 0 byte
-	//	    // of the reserve offset.
-	//	    this.buffer.writeUInt32BE(++this.extraNonce, this.reserveOffset);
-	//	    return global.coinFuncs.convertBlob(this.buffer).toString("hex");
-	//	};
-	//
-	// WHY THIS FIELD EXISTS (real, live-reproduced production
-	// data-integrity bug, sxmr-phx-dump): before it, two separate
-	// stratum logins against the SAME leaf at the SAME tip received
-	// BYTE-IDENTICAL mining blobs (only job_id/target differed),
-	// because jobFromSharedTemplate copied tpl.Header /
-	// tpl.RawTemplateBlob BY REFERENCE into every per-session *Job and
-	// patched nothing. Every Monero-family miner on the leaf was
-	// therefore searching the exact same space as every other one.
-	// jobFromSharedTemplate now consumes the next value off this
-	// generation's counter on EVERY derivation and stamps it
-	// big-endian at ReservedOffset+0:+4, re-deriving the hashing blob
-	// from the patched raw template afterward (patching the coinbase
-	// tx changes the merkle root, which is embedded in the hashing
-	// blob).
-	//
-	// DELIBERATELY A POINTER, REPLACED (never merely reset in place)
-	// whenever jm.sharedTemplate is genuinely replaced -- matching
-	// legacy's own `this.extraNonce = 0` living in the BlockTemplate
-	// CONSTRUCTOR, i.e. a fresh template means a fresh counter, and
-	// the counter never persists across template generations. A
-	// pointer rather than inline fields so that the (template,
-	// generation) pair can be snapshotted together under jm.mu and
-	// handed to jobFromSharedTemplate as one consistent unit: that is
-	// what makes it impossible for a derivation racing a template
-	// swap to consume a value from the NEW generation's counter while
-	// stamping it into the OLD generation's bytes (or vice versa),
-	// which would reintroduce duplicate stamps within a single
-	// template generation -- exactly the bug this closes.
-	//
-	// nil whenever jm.sharedTemplate is nil (no template established
-	// yet); read via sharedTemplateSnapshot, written via
-	// setSharedTemplate / invalidateAll / adoptRelayedJobShared,
-	// always in the SAME jm.mu-held critical section that writes
-	// jm.sharedTemplate itself.
+	// Monero-family sessions derive their individual jobs from a single
+	// daemon or relay template. Replace its extraNonce counter with it
+	// under mu so a derivation always sees a matching template and counter.
+	sharedTemplate    *Job
 	sharedTemplateGen *sharedTemplateGeneration
 
-	// templateFetchMu is the NEW, single, process-wide single-flight
-	// lock guarding "is there a shared template at all yet" --
-	// deliberately DISTINCT from genLocks below (which is per-session).
-	// This is what makes a cold-start stampede across MANY different
-	// sessions collapse to ONE real GetBlockTemplate call instead of
-	// N: genLocks alone cannot do that, since by construction each
-	// stampeding session holds a DIFFERENT session's lock. It mirrors
-	// genLocks' own established single-flight pattern, just applied
-	// at the shared-template level instead of the per-session level.
-	// Never held across a notify/subscriber callback -- only across
-	// the one real GetBlockTemplate round trip and the snapshot/
-	// install of its result (see currentSharedTemplate).
-	templateFetchMu sync.Mutex
+	// One shared daemon fetch at a time. A waiter may leave on cancellation.
+	templateFetch chan struct{}
 
-	// genLocks holds one lazily-created *sync.Mutex per session
-	// job-cache key (map[string]*sync.Mutex, via sync.Map so lookups/
-	// creations don't need a separate lock of their own), serializing
-	// concurrent new-template generation ONLY for the SAME session --
-	// see jobForSession's own doc comment for the full rationale and
-	// the incident (brief2.md, second finding on the
-	// phx-dump.supportxmr.com leaf) that required narrowing this from
-	// a single global sync.Mutex (the original genMu) to per-session
-	// granularity. Deliberately never pruned/removed as session keys
-	// age out (InvalidateAll wipes perSession/jobsByID but leaves
-	// genLocks alone) -- a stray *sync.Mutex per distinct session key
-	// ever seen over this process's
-	// lifetime is a few dozen bytes each, the same order of magnitude
-	// this package already accepts for jobsByID's own unbounded-by-ID
-	// growth, and pruning it safely (without racing a lock currently
-	// held by another goroutine) would need real reference-counting
-	// for no measurable benefit at realistic connection counts.
-	genLocks sync.Map
+	// fetching maps a session key to the completion of its active fetch.
+	// Entries exist only while generating work, including across invalidation.
+	fetching sync.Map
 
 	subMu sync.RWMutex
 	subs  map[uint64]func(source string)
@@ -641,11 +463,12 @@ func NewJobManager(cfg JobManagerConfig) *JobManager {
 		cfg.Algo = poolpb.Algo_ALGO_SHA3X
 	}
 	return &JobManager{
-		cfg:        cfg,
-		perSession: make(map[string]*Job),
-		jobsByID:   make(map[string]*Job),
-		subs:       make(map[uint64]func(source string)),
-		logger:     logger,
+		templateFetch: make(chan struct{}, 1),
+		cfg:           cfg,
+		perSession:    make(map[string]*Job),
+		jobsByID:      make(map[string]*Job),
+		subs:          make(map[uint64]func(source string)),
+		logger:        logger,
 	}
 }
 
@@ -712,106 +535,99 @@ func (jm *JobManager) JobForSessionAtDifficulty(ctx context.Context, sessionKey 
 	return jm.jobForSession(ctx, sessionKey, difficulty)
 }
 
+// A continuous stream of invalidations must not keep a request alive forever.
+const maxGenerationAttempts = 8
+
 func (jm *JobManager) jobForSession(ctx context.Context, sessionKey string, difficulty uint64) (*Job, error) {
-	if job, ok := jm.lookupSession(sessionKey); ok {
+	// A cache miss has one producer per session. Waiters check the cache
+	// again when the producer exits, including if it failed or was canceled.
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if job, _ := jm.lookupSession(sessionKey); job != nil {
+			return job, nil
+		}
+		done := make(chan struct{})
+		current, loaded := jm.fetching.LoadOrStore(sessionKey, done)
+		if !loaded {
+			defer func() {
+				jm.fetching.Delete(sessionKey)
+				close(done)
+			}()
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-current.(chan struct{}):
+		}
+	}
+
+	shared := jm.usesSharedTemplate()
+	for range maxGenerationAttempts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cached, generation := jm.lookupSession(sessionKey)
+		if cached != nil {
+			return cached, nil
+		}
+		var job *Job
+		var err error
+		var size int
+		if shared {
+			tpl, gen, fetchErr := jm.currentSharedTemplate(ctx, generation)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			if tpl == nil {
+				// A relay or a new tip replaced the cache during the fetch.
+				continue
+			}
+			job, err = jm.jobFromSharedTemplate(tpl, gen, difficulty)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			job, err = jm.fetchTemplate(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("jobs: session %s: %w", sessionKey, err)
+			}
+			job.StaticDifficulty = difficulty
+			size = jm.templateSizeForRelay(job)
+		}
+
+		jm.mu.Lock()
+		if jm.generation != generation {
+			jm.mu.Unlock()
+			continue
+		}
+		if !shared {
+			jm.recordBestLocked(job.Height, size)
+		}
+		jm.perSession[sessionKey] = job
+		jm.jobsByID[job.ID] = job
+		jm.mu.Unlock()
+		jm.cfg.Debug.Debugf("jobs: job created session=%s job_id=%s height=%d static_difficulty=%d network_target_difficulty=%d", sessionKey, job.ID, job.Height, job.StaticDifficulty, job.NetworkTargetDifficulty)
 		return job, nil
 	}
+	return nil, fmt.Errorf("jobs: template changed during %d consecutive attempts", maxGenerationAttempts)
+}
 
-	if jm.usesSharedTemplate() {
-		return jm.jobForSessionFromSharedTemplate(ctx, sessionKey, difficulty)
-	}
-
-	// NARROWED LOCK GRANULARITY (brief2.md, second finding, discovered
-	// while implementing that fix's own required regression test):
-	// this used to acquire a single, process-wide jm.genMu
-	// sync.Mutex here, serializing EVERY concurrent first-request
-	// across EVERY session, not just concurrent first-requests for
-	// the SAME session -- confirmed via a live experiment (20
-	// concurrent JobForSessionAtDifficulty calls for 20 DISTINCT
-	// sessions against a mock GetBlockTemplate with an artificial
-	// 30ms delay took ~607ms total, i.e. fully serialized, not the
-	// ~30ms true concurrent execution would take). That mattered
-	// beyond raw throughput:
-	// internal/leaflib/direct.Server.invalidateAndRepushJobs' own
-	// brief2.md fix bounds/parallelizes its per-session fan-out
-	// specifically so a mass cache invalidation (every session's
-	// entry missing at once) completes in time proportional to
-	// session_count/concurrency rather than session_count -- which
-	// the old single global genMu would have silently defeated
-	// entirely, since every one of those concurrent callers would
-	// still have funneled through the exact same single mutex one at
-	// a time regardless of how many goroutines Server dispatched.
-	// jm.genLocks (see that field's own doc comment) replaces genMu
-	// with one lazily-created *sync.Mutex PER SESSION instead,
-	// preserving the original, still-needed guarantee (concurrent
-	// first-requests for the SAME session collapse to a single real
-	// fetch, all sharing its result -- see
-	// TestJobForSessionConcurrentFirstRequestsForSameSessionDoNotDuplicate)
-	// while letting genuinely different sessions' real
-	// GetBlockTemplate calls run fully concurrently, exactly as
-	// direct.Server.invalidateAndRepushJobs' own fan-out now expects.
-	genLockAny, _ := jm.genLocks.LoadOrStore(sessionKey, &sync.Mutex{})
-	genLock := genLockAny.(*sync.Mutex)
-	genLock.Lock()
-	defer genLock.Unlock()
-
-	if job, ok := jm.lookupSession(sessionKey); ok {
-		return job, nil
-	}
-
-	jm.cfg.Debug.Debugf("solo: fetching block template for session=%s at difficulty=%d", sessionKey, difficulty)
-	result, err := jm.cfg.Node.GetBlockTemplate(ctx, jm.cfg.PayoutAddress, jm.cfg.Algo)
+func (jm *JobManager) fetchTemplate(ctx context.Context) (*Job, error) {
+	tpl, err := jm.cfg.Node.GetBlockTemplate(ctx, jm.cfg.PayoutAddress, jm.cfg.Algo)
 	if err != nil {
-		jm.cfg.Debug.Debugf("solo: GetBlockTemplate for session=%s failed: %v", sessionKey, err)
-		return nil, fmt.Errorf("solo: GetBlockTemplate for session %s: %w", sessionKey, err)
+		return nil, fmt.Errorf("jobs: GetBlockTemplate: %w", err)
 	}
-	if result == nil {
-		return nil, fmt.Errorf("solo: GetBlockTemplate returned a nil job for session %s", sessionKey)
+	if tpl == nil {
+		return nil, fmt.Errorf("jobs: GetBlockTemplate returned a nil job")
 	}
-	// Unconditional (always-on, non-Debug-gated) log line: a fresh
-	// block template was just fetched from the base node for a
-	// first-seen/cache-invalidated session (this IS the "new block
-	// template" event -- a cache HIT for an already-cached session
-	// returns early above, before this GetBlockTemplate call is ever
-	// made).
-	// Added so real network target difficulty is visible in a leaf's
-	// normal logs by default, without needing to restart with debug
-	// logging enabled -- see this line's own feature brief for the
-	// live-LWMA-testing motivation. Deliberately additive alongside
-	// (not a replacement for) the existing jm.cfg.Debug.Debugf line
-	// below, which keeps its own distinct verbose-debug role.
-	jm.logger.Printf("solo: new block template fetched (algo=%s height=%d network_target_difficulty=%d)", algoWireName(result.Algo), result.Height, result.NetworkTargetDifficulty)
-	job := result
-	job.StaticDifficulty = difficulty
-	if job.CreatedAt.IsZero() {
-		job.CreatedAt = time.Now()
+	if tpl.CreatedAt.IsZero() {
+		tpl.CreatedAt = time.Now()
 	}
-
-	// Tracked-best bookkeeping (relay-template-adoption brief,
-	// section 3): this fetch's own (height, size) is only recorded as
-	// the new tracked best if there is no baseline yet (true cold
-	// start -- always adopt, exactly like today) OR it is genuinely
-	// better than what's already tracked (which may be relay-sourced
-	// and ahead of what THIS particular fetch just observed). This
-	// job is still cached/served for this session unconditionally
-	// either way —
-	// per-session independent template fetching (this package's core
-	// design, see Job's own doc comment) is never short-circuited by
-	// this bookkeeping; only the shared best-tracker's own value is
-	// protected from regressing below a genuinely superior relayed
-	// template. (Factored into recordBestIfBetter so the
-	// shared-template fetch path applies the IDENTICAL rule -- see
-	// that helper's own doc comment.)
-	jm.recordBestIfBetter(job)
-
-	jm.mu.Lock()
-	jm.perSession[sessionKey] = job
-	jm.jobsByID[job.ID] = job
-	jm.mu.Unlock()
-
-	jm.cfg.Debug.Debugf("solo: job created session=%s job_id=%s height=%d static_difficulty=%d network_target_difficulty=%d", sessionKey, job.ID, job.Height, job.StaticDifficulty, job.NetworkTargetDifficulty)
-
-	return job, nil
+	jm.logger.Printf("solo: new block template fetched (algo=%s height=%d network_target_difficulty=%d)", leaflib.AlgoWireName(tpl.Algo), tpl.Height, tpl.NetworkTargetDifficulty)
+	return tpl, nil
 }
 
 // usesSharedTemplate reports whether this JobManager derives every
@@ -879,7 +695,7 @@ func (jm *JobManager) jobForSession(ctx context.Context, sessionKey string, diff
 //     a cosmetic one. RXT keeps its existing per-session independent
 //     fetch behavior untouched.
 func (jm *JobManager) usesSharedTemplate() bool {
-	return IsMoneroFamilyAlgo(jm.cfg.Algo)
+	return stratum.IsMoneroFamilyAlgo(jm.cfg.Algo)
 }
 
 // sharedTemplateGeneration is the small bundle of per-shared-template
@@ -956,31 +772,13 @@ func (jm *JobManager) sharedTemplateSnapshot() (*Job, *sharedTemplateGeneration,
 	return jm.sharedTemplate, jm.sharedTemplateGen, jm.sharedTemplate != nil
 }
 
-// setSharedTemplate installs tpl as the shared current template every
-// subsequent per-session Job derivation reads from. Called by the
-// local-fetch path (currentSharedTemplate), the local tip-change path
-// (tipPollLoop, via invalidateAll's seed parameter) and the
-// relay-adoption path (adoptRelayedJob).
-//
-// Always installs a FRESH, zero-valued generation alongside it, in
-// the same critical section -- a genuinely new template gets a
-// genuinely new extraNonce counter, exactly like the legacy
-// reference's `this.extraNonce = 0` living in the BlockTemplate
-// constructor. See JobManager.sharedTemplateGen's doc comment.
-func (jm *JobManager) setSharedTemplate(tpl *Job) {
-	jm.mu.Lock()
+// installTemplateLocked pairs a new template with a fresh extranonce counter.
+// The caller holds jm.mu.
+func (jm *JobManager) installTemplateLocked(tpl *Job) {
 	jm.sharedTemplate = tpl
 	jm.sharedTemplateGen = newSharedTemplateGeneration(tpl)
-	jm.mu.Unlock()
 }
 
-// newSharedTemplateGeneration mints the fresh, zero-valued derivation
-// state that accompanies a newly-installed shared template -- nil
-// when there is no template to accompany (tpl == nil, i.e. an
-// unseeded invalidation), so that sharedTemplateSnapshot's
-// (nil, nil, false) contract holds. The single place this pairing is
-// constructed, so no call site can install a template while
-// forgetting its generation (or vice versa).
 func newSharedTemplateGeneration(tpl *Job) *sharedTemplateGeneration {
 	if tpl == nil {
 		return nil
@@ -988,86 +786,58 @@ func newSharedTemplateGeneration(tpl *Job) *sharedTemplateGeneration {
 	return &sharedTemplateGeneration{}
 }
 
-// currentSharedTemplate returns the shared current template, together
-// with that same generation's own derivation state (see
-// JobManager.sharedTemplateGen), fetching the template from the real
-// node EXACTLY ONCE if none exists yet.
-//
-// This is the single-flight heart of this fix. The fast path is a
-// plain RLock snapshot (no fetch, no exclusive lock) -- that is what
-// every one of N stampeding sessions hits once ANY one of them has
-// established the template. Only a genuine "no shared template at
-// all yet" state (first-ever cold start, or the first request after
-// an unseeded InvalidateAll) takes jm.templateFetchMu, and the
-// double-check INSIDE that lock is what guarantees the other N-1
-// waiters return the just-installed template instead of each firing
-// their own redundant GetBlockTemplate call. See
-// JobManager.templateFetchMu's doc comment for why genLocks alone
-// cannot provide this guarantee.
-func (jm *JobManager) currentSharedTemplate(ctx context.Context) (*Job, *sharedTemplateGeneration, error) {
+// currentSharedTemplate coalesces cold template fetches across sessions.
+// Recheck the generation and cache after acquiring the shared slot.
+func (jm *JobManager) currentSharedTemplate(ctx context.Context, generation uint64) (*Job, *sharedTemplateGeneration, error) {
 	if tpl, gen, ok := jm.sharedTemplateSnapshot(); ok {
 		return tpl, gen, nil
 	}
+	select {
+	case jm.templateFetch <- struct{}{}:
+		defer func() { <-jm.templateFetch }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 
-	jm.templateFetchMu.Lock()
-	defer jm.templateFetchMu.Unlock()
-
-	// Double-check under the single-flight lock: while this goroutine
-	// was waiting, another one may have already completed the real
-	// fetch (or a relay adoption / tip-poll seed may have installed
-	// one). Returning it here instead of fetching again is precisely
-	// what collapses N concurrent cold-start requests to 1 real call.
-	if tpl, gen, ok := jm.sharedTemplateSnapshot(); ok {
+	// Another miner may have populated the template while we waited.
+	jm.mu.RLock()
+	current, tpl, gen := jm.generation, jm.sharedTemplate, jm.sharedTemplateGen
+	jm.mu.RUnlock()
+	if current != generation {
+		return nil, nil, nil
+	}
+	if tpl != nil {
 		return tpl, gen, nil
 	}
 
-	jm.cfg.Debug.Debugf("solo: no shared template established yet -- fetching one (single-flight) for algo=%s", algoWireName(jm.cfg.Algo))
-	tpl, err := jm.cfg.Node.GetBlockTemplate(ctx, jm.cfg.PayoutAddress, jm.cfg.Algo)
+	tpl, err := jm.fetchTemplate(ctx)
 	if err != nil {
-		jm.cfg.Debug.Debugf("solo: shared-template GetBlockTemplate failed: %v", err)
-		return nil, nil, fmt.Errorf("solo: GetBlockTemplate for the shared current template: %w", err)
+		return nil, nil, err
 	}
-	if tpl == nil {
-		return nil, nil, fmt.Errorf("solo: GetBlockTemplate returned a nil shared current template")
+	size := jm.templateSizeForRelay(tpl)
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	if jm.generation != generation {
+		return nil, nil, nil
 	}
-	if tpl.CreatedAt.IsZero() {
-		tpl.CreatedAt = time.Now()
-	}
-	// Same unconditional (non-Debug-gated) "new block template
-	// fetched" log line the per-session path emits -- see jobForSession's own
-	// comment on it. In shared-template mode this now fires ONCE per
-	// real template, which is exactly the 41,783-lines-per-height
-	// symptom this fix removes.
-	jm.logger.Printf("solo: new block template fetched (algo=%s height=%d network_target_difficulty=%d)", algoWireName(tpl.Algo), tpl.Height, tpl.NetworkTargetDifficulty)
-
-	jm.recordBestIfBetter(tpl)
-	jm.setSharedTemplate(tpl)
-	// Re-snapshot rather than returning a locally-minted generation:
-	// setSharedTemplate is the single owner of the (template,
-	// generation) pairing, and re-reading it here guarantees this
-	// caller derives against the generation that is genuinely
-	// installed (if a concurrent tip-change/relay adoption slipped a
-	// NEWER template in between, this returns THAT pair --
-	// consistently -- rather than a stale template with a live
-	// counter).
-	if installed, gen, ok := jm.sharedTemplateSnapshot(); ok {
-		return installed, gen, nil
-	}
-	return tpl, newSharedTemplateGeneration(tpl), nil
+	jm.recordBestLocked(tpl.Height, size)
+	jm.installTemplateLocked(tpl)
+	return tpl, jm.sharedTemplateGen, nil
 }
 
-// recordBestIfBetter applies the tracked-best (height, size)
-// bookkeeping to tpl -- the EXACT same "only adopt if there's no
-// baseline yet or this is genuinely better" rule jobForSession's own
-// local-fetch path already applied inline (see the comment there and
-// isBetterCandidate's doc comment). Factored out rather than
-// duplicated so the shared-template fetch path and the per-session fetch
-// path can never drift on it.
 func (jm *JobManager) recordBestIfBetter(job *Job) {
 	size := jm.templateSizeForRelay(job)
-	best := jm.currentBestSnapshot()
-	if !best.set || isBetterCandidate(best.height, job.Height, best.size, size) {
-		jm.setBest(job.Height, size)
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+	jm.recordBestLocked(job.Height, size)
+}
+
+func (jm *JobManager) recordBestLocked(height uint64, size int) {
+	if !jm.bestSet || isBetterCandidate(jm.bestHeight, height, jm.bestSize, size) {
+		jm.bestHeight, jm.bestSize, jm.bestSet = height, size, true
 	}
 }
 
@@ -1087,11 +857,11 @@ func (jm *JobManager) recordBestIfBetter(job *Job) {
 // multiple sessions. Each session gets its own distinct *Job value
 // with:
 //
-//   - its OWN fresh random Job.ID (newRandomHexID), so submit-time
+//   - its OWN fresh random Job.ID (leaflib.NewRandomHexID), so submit-time
 //     job ownership via Session's own bounded jobList/jobLog
 //     (session.go) keeps working per-session exactly as before;
 //   - its OWN StaticDifficulty (per-session vardiff, vardiff.go);
-//   - its OWN zero-value nonceMu/usedNonces set, so MarkNonceUsed
+//   - its OWN zero-value nonce history, so MarkNonceUsed
 //     replay protection is per-session and one session can never
 //     exhaust or interfere with another's tracked-nonce state.
 //
@@ -1131,7 +901,7 @@ func (jm *JobManager) recordBestIfBetter(job *Job) {
 // what keeps every Tari/non-Monero caller and every
 // non-Monero-shaped test double behaving exactly as before.
 func (jm *JobManager) jobFromSharedTemplate(tpl *Job, gen *sharedTemplateGeneration, difficulty uint64) (*Job, error) {
-	id, err := newRandomHexID()
+	id, err := leaflib.NewRandomHexID()
 	if err != nil {
 		return nil, fmt.Errorf("solo: generating random job id for a shared-template-derived job: %w", err)
 	}
@@ -1172,12 +942,12 @@ func (jm *JobManager) jobFromSharedTemplate(tpl *Job, gen *sharedTemplateGenerat
 // stampedMoneroTemplate is one derived job's OWN, freshly-allocated,
 // extraNonce-stamped view of a shared Monero template: the patched
 // raw blocktemplate_blob, the hashing blob genuinely RE-DERIVED from
-// those patched bytes, and a fresh *moneroTemplateData carrying
+// those patched bytes, and a fresh *MoneroTemplateData carrying
 // exactly those same two buffers.
 //
 // All three travel together on purpose. MoneroNodeClient's
 // BuildCandidateBlock patches the miner's nonce into
-// job.TemplateData.(*moneroTemplateData).TemplateBlob and
+// job.TemplateData.(*MoneroTemplateData).TemplateBlob and
 // cross-checks the nonce offset it re-parses from that same struct's
 // HashingBlob -- so a Job whose Header/RawTemplateBlob were stamped
 // while its TemplateData still pointed at the PARENT template's
@@ -1188,7 +958,7 @@ func (jm *JobManager) jobFromSharedTemplate(tpl *Job, gen *sharedTemplateGenerat
 type stampedMoneroTemplate struct {
 	templateBlob []byte
 	hashingBlob  []byte
-	data         *moneroTemplateData
+	data         *MoneroTemplateData
 }
 
 // extraNonceStampedTemplate is the real port of the legacy
@@ -1232,7 +1002,7 @@ type stampedMoneroTemplate struct {
 // pervasive "best-effort, never block the primary path" convention
 // (checkin, relay publish, XNP-proxy reservation):
 //
-//   - gen is nil, or tpl carries no *moneroTemplateData, or it has
+//   - gen is nil, or tpl carries no *MoneroTemplateData, or it has
 //     no raw template blob: not a Monero-family shared template at
 //     all (e.g. every Tari path, and this package's own Tari-shaped
 //     test doubles) -- nothing to stamp. Every one of these is now
@@ -1293,9 +1063,9 @@ func (jm *JobManager) extraNonceStampedTemplate(tpl *Job, gen *sharedTemplateGen
 		jm.logger.Printf("solo: monero: extraNonceStampedTemplate skipped (tpl_nil=%v gen_nil=%v) -- per-job extraNonce stamp omitted for this derivation", tpl == nil, gen == nil)
 		return none, false
 	}
-	data, ok := tpl.TemplateData.(*moneroTemplateData)
+	data, ok := tpl.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
-		jm.logger.Printf("solo: monero: shared template's TemplateData is not a usable *moneroTemplateData (concrete type %T) -- per-job extraNonce stamp omitted for this derivation, height=%d", tpl.TemplateData, tpl.Height)
+		jm.logger.Printf("solo: monero: shared template's TemplateData is not a usable *MoneroTemplateData (concrete type %T) -- per-job extraNonce stamp omitted for this derivation, height=%d", tpl.TemplateData, tpl.Height)
 		return none, false
 	}
 	if len(tpl.RawTemplateBlob) == 0 {
@@ -1342,7 +1112,7 @@ func (jm *JobManager) extraNonceStampedTemplate(tpl *Job, gen *sharedTemplateGen
 	// re-parsed offset disagrees with data.NonceOffset, so proving it
 	// HERE (where the fallback is free) is strictly better than
 	// discovering it at block-find time.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(hashingBlob)
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(hashingBlob)
 	if err != nil {
 		gen.stampUnavailable.Store(true)
 		jm.logger.Printf("solo: monero: WARNING: could not parse the nonce offset out of the extraNonce-stamped hashing blob (extra_nonce=%d height=%d): %v -- falling back to the UNSTAMPED shared template bytes for every job derived from this template", nonce, tpl.Height, err)
@@ -1357,7 +1127,7 @@ func (jm *JobManager) extraNonceStampedTemplate(tpl *Job, gen *sharedTemplateGen
 	return stampedMoneroTemplate{
 		templateBlob: templateBlob,
 		hashingBlob:  hashingBlob,
-		data: &moneroTemplateData{
+		data: &MoneroTemplateData{
 			HashingBlob:    hashingBlob,
 			TemplateBlob:   templateBlob,
 			NonceOffset:    nonceOffset,
@@ -1369,88 +1139,20 @@ func (jm *JobManager) extraNonceStampedTemplate(tpl *Job, gen *sharedTemplateGen
 	}, true
 }
 
-// jobForSessionFromSharedTemplate is jobForSession's cache-miss path
-// for the algos usesSharedTemplate covers. It NEVER calls
-// jm.cfg.Node.GetBlockTemplate itself -- it goes through
-// currentSharedTemplate, which fetches at most once process-wide per
-// template generation -- and then derives THIS session's own Job from
-// that shared template and caches it under
-// perSession[sessionKey]/jobsByID[job.ID] exactly as the per-session
-// path always has.
-//
-// The per-session jm.genLocks single-flight is deliberately KEPT here
-// (not replaced by templateFetchMu): it still provides the original,
-// independently-needed guarantee that two concurrent first-requests
-// for the SAME session collapse to ONE cached Job rather than two
-// (preserving JobForSession's documented "repeat requests for the same
-// session get the SAME Job / consistent job_id" contract -- see
-// TestJobForSessionConcurrentFirstRequestsForSameSessionDoNotDuplicate).
-// The two locks are strictly nested, always in the same order (genLock
-// then templateFetchMu, never the reverse), so they cannot deadlock.
-func (jm *JobManager) jobForSessionFromSharedTemplate(ctx context.Context, sessionKey string, difficulty uint64) (*Job, error) {
-	genLockAny, _ := jm.genLocks.LoadOrStore(sessionKey, &sync.Mutex{})
-	genLock := genLockAny.(*sync.Mutex)
-	genLock.Lock()
-	defer genLock.Unlock()
-
-	if job, ok := jm.lookupSession(sessionKey); ok {
-		return job, nil
-	}
-
-	tpl, gen, err := jm.currentSharedTemplate(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	job, err := jm.jobFromSharedTemplate(tpl, gen, difficulty)
-	if err != nil {
-		return nil, err
-	}
-
-	jm.mu.Lock()
-	jm.perSession[sessionKey] = job
-	jm.jobsByID[job.ID] = job
-	jm.mu.Unlock()
-
-	jm.cfg.Debug.Debugf("solo: job derived from shared template session=%s job_id=%s height=%d static_difficulty=%d network_target_difficulty=%d (no daemon call)", sessionKey, job.ID, job.Height, job.StaticDifficulty, job.NetworkTargetDifficulty)
-
-	return job, nil
-}
-
-// RestampDifficulty is vardiff.go's job-push mechanism: given that
-// session's CURRENTLY cached Job (block template, height, header — all
-// unchanged, no new GRPC call needed), produce and cache a new *Job
-// with the SAME
-// ID/Height/Header/BlockHash/NetworkTargetDifficulty/Result but a NEW
-// StaticDifficulty, replacing the old entry under both
-// perSession[sessionKey] and jobsByID[id] — mirroring
-// go-tari-sha3x-solo-stratum's getJob(), which on every SendNewJob
-// call constructs a brand new minerTracking.MinerJob (with a fresh,
-// empty UsedNonces set) under the SAME jobLog[blockHash] key whenever
-// the block hash is unchanged, just with an updated Target field. If
-// sessionKey has no cached Job yet (a retarget firing before this
-// session's first getjob/login, which in practice can't happen since a
-// session always logs in before its vardiff loop can start — see
-// vardiff.go's runVardiffLoop is only started after Run begins, and
-// login is the first message any session sends), this falls back to
-// generating a brand new one at the requested difficulty, exactly like
-// JobForSessionAtDifficulty would. If the cached Job's StaticDifficulty
-// already equals difficulty, the existing Job is returned unchanged
-// (no-op, no new cache entry) — callers (vardiff.go's maybeRetarget)
-// are expected not to call this unless the retarget algorithm actually
-// decided the difficulty changed, but this guard makes RestampDifficulty
-// itself idempotent regardless.
+// RestampDifficulty atomically changes the target on existing work. Cache
+// replacement cannot intervene between the lookup and the two writes. Only
+// the cache-miss path needs an RPC and runs outside the critical section.
 func (jm *JobManager) RestampDifficulty(ctx context.Context, sessionKey string, difficulty uint64) (*Job, error) {
-	jm.mu.RLock()
-	existing, ok := jm.perSession[sessionKey]
-	jm.mu.RUnlock()
-	if !ok {
+	jm.mu.Lock()
+	existing := jm.perSession[sessionKey]
+	if existing == nil {
+		jm.mu.Unlock()
 		return jm.jobForSession(ctx, sessionKey, difficulty)
 	}
+	defer jm.mu.Unlock()
 	if existing.StaticDifficulty == difficulty {
 		return existing, nil
 	}
-
 	restamped := &Job{
 		ID:                      existing.ID,
 		Algo:                    existing.Algo,
@@ -1467,19 +1169,16 @@ func (jm *JobManager) RestampDifficulty(ctx context.Context, sessionKey string, 
 		CreatedAt:               existing.CreatedAt,
 	}
 
-	jm.mu.Lock()
+	restamped.nonces.Store(existing.nonceHistory())
 	jm.perSession[sessionKey] = restamped
 	jm.jobsByID[restamped.ID] = restamped
-	jm.mu.Unlock()
-
 	return restamped, nil
 }
 
-func (jm *JobManager) lookupSession(sessionKey string) (*Job, bool) {
+func (jm *JobManager) lookupSession(sessionKey string) (*Job, uint64) {
 	jm.mu.RLock()
 	defer jm.mu.RUnlock()
-	job, ok := jm.perSession[sessionKey]
-	return job, ok
+	return jm.perSession[sessionKey], jm.generation
 }
 
 // GetJob returns the job matching id, searching across every
@@ -1570,24 +1269,10 @@ func (jm *JobManager) invalidateAll(source string, seed *Job) {
 		seed = nil
 	}
 	jm.mu.Lock()
+	jm.generation++
 	jm.perSession = make(map[string]*Job)
 	jm.jobsByID = make(map[string]*Job)
-	// Dropping the shared template here is what makes the NEXT
-	// per-session request establish a genuinely fresh one (exactly
-	// once, via currentSharedTemplate's single-flight) rather than
-	// keep deriving jobs from a template for a tip that has already
-	// moved.
-	jm.sharedTemplate = seed
-	// A genuinely new template generation means a genuinely FRESH
-	// extraNonce counter, restarting at 0 -- matching legacy's own
-	// `this.extraNonce = 0` in the BlockTemplate constructor. Written
-	// in the SAME critical section as jm.sharedTemplate so no
-	// derivation can ever observe a new template paired with the old
-	// generation's counter (see
-	// JobManager.sharedTemplateGen's doc comment). nil when seed is
-	// nil (unseeded invalidation), which currentSharedTemplate's
-	// next fetch then replaces.
-	jm.sharedTemplateGen = newSharedTemplateGeneration(seed)
+	jm.installTemplateLocked(seed)
 	jm.mu.Unlock()
 	if seed != nil {
 		jm.cfg.Debug.Debugf("solo: per-session job cache invalidated and reseeded with an already-fetched shared template (job_id=%s height=%d) -- no per-session daemon calls needed", seed.ID, seed.Height)
@@ -1973,7 +1658,7 @@ func (jm *JobManager) templateSizeForRelay(job *Job) int {
 //  2. Pre-fix, every session was handed the SAME literal *Job pointer,
 //     which silently discarded each session's own vardiff difficulty
 //     (all sessions inherited the relayed job's single
-//     StaticDifficulty) and made one shared nonceMu/usedNonces set
+//     StaticDifficulty) and made one shared nonce history
 //     serve every session at once. Deriving per-session restores the
 //     per-session Job guarantee this codebase depends on for
 //     submit-time ownership/replay protection -- see
@@ -1994,6 +1679,7 @@ func (jm *JobManager) adoptRelayedJob(job *Job) {
 	for sessionKey := range jm.perSession {
 		newPerSession[sessionKey] = job
 	}
+	jm.generation++
 	jm.perSession = newPerSession
 	jm.jobsByID = map[string]*Job{job.ID: job}
 	jm.mu.Unlock()
@@ -2011,6 +1697,7 @@ func (jm *JobManager) adoptRelayedJobShared(job *Job) {
 	// Snapshot which sessions are currently known, and each one's own
 	// current difficulty, so it can be preserved across the adoption.
 	jm.mu.RLock()
+	generation := jm.generation
 	difficulties := make(map[string]uint64, len(jm.perSession))
 	for sessionKey, prev := range jm.perSession {
 		if prev != nil {
@@ -2053,15 +1740,20 @@ func (jm *JobManager) adoptRelayedJobShared(job *Job) {
 	// Capture the reseeded count BEFORE publishing newPerSession into
 	// jm.perSession below. Once that assignment happens and jm.mu is
 	// released, newPerSession is no longer exclusively owned by this
-	// goroutine -- a concurrent jobForSessionFromSharedTemplate can
+	// goroutine -- a concurrent jobForSession can
 	// take jm.mu and write into that SAME map, so reading
 	// len(newPerSession) afterwards would be a genuine data race
 	// (confirmed by `go test -race`).
 	reseeded := len(newPerSession)
 
 	jm.mu.Lock()
+	if generation != jm.generation {
+		jm.mu.Unlock()
+		return
+	}
 	jm.sharedTemplate = job
 	jm.sharedTemplateGen = gen
+	jm.generation++
 	jm.perSession = newPerSession
 	jm.jobsByID = newJobsByID
 	jm.mu.Unlock()
@@ -2083,7 +1775,7 @@ func (jm *JobManager) adoptRelayedJobShared(job *Job) {
 // itself is already a complete no-op on a nil/disabled Relay, and any
 // real publish error is only logged.
 func (jm *JobManager) publishTemplateForJob(ctx context.Context, job *Job, data []byte) {
-	algo := algoWireName(jm.cfg.Algo)
+	algo := leaflib.AlgoWireName(jm.cfg.Algo)
 	network := jm.cfg.Network
 	msg := relay.TemplateMessage{
 		Algo:         algo,
@@ -2116,32 +1808,15 @@ func syntheticTipDedupHash(algo, network string, height uint64) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// newRandomHexID and newSessionXN are now thin wrappers over
-// internal/leaflib's identically named exported functions (EXTRACTED
-// there so internal/leaflib/direct — which used to hand-derive a
-// byte-for-byte duplicate of each of these in its own wireutil.go —
-// can reuse the exact same real implementations; see
-// leaflib/wireutil.go's doc comment for the full rationale). See each
-// leaflib function's own doc comment for the full ported provenance;
-// unchanged behavior, just relocated.
-//
-// This package used to also carry a jobIDFromBlockHash thin wrapper
-// over leaflib.JobIDFromBlockHash, deriving a job's ID from its
-// BlockHash. That is now REMOVED: job_id must be a purely random,
-// opaque wire token, never content-derived — see node.go's
-// tariJobFromResult and monero_node.go's GetBlockTemplate doc
-// comments for the full real-production-bug rationale. Both this
-// package's own call sites now mint via newRandomHexID instead.
-func newRandomHexID() (string, error) {
-	return leaflib.NewRandomHexID()
+// CacheSizes reports the number of cached sessions and job IDs at one instant.
+func (jm *JobManager) CacheSizes() (int, int) {
+	jm.mu.RLock()
+	defer jm.mu.RUnlock()
+	return len(jm.perSession), len(jm.jobsByID)
 }
 
-// newSessionXN is a package-level func-var (not a plain func) purely
-// so tests can substitute a deterministic/instrumented replacement —
-// mirrors this repo's existing test-injectable-randomness convention
-// (vardiff.go's vardiffJitterFunc doc comment cites the same pattern
-// elsewhere in this codebase). Production code always calls through
-// this var; its default value is the real leaflib.NewSessionXN.
-var newSessionXN = func() (string, error) {
-	return leaflib.NewSessionXN()
-}
+// DeliveryKey identifies both the work and the target visible to the miner.
+func (j *Job) DeliveryKey() (string, uint64) { return j.ID, j.StaticDifficulty }
+
+// IssuedAt returns the original issue time, including after a difficulty change.
+func (j *Job) IssuedAt() time.Time { return j.CreatedAt }

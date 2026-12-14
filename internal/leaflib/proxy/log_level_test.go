@@ -40,7 +40,7 @@ func TestHandleLine_UnparseableMessage_SuppressedAtLogLevelZero(t *testing.T) {
 		t.Fatal("expected a registered session after login")
 	}
 
-	sess.handleLine("this is not valid json{{{")
+	sess.HandleLine("this is not valid json{{{")
 
 	if buf.Len() != 0 {
 		t.Fatalf("expected NO log output at -log-level=0 for an unparseable message, got %q", buf.String())
@@ -64,7 +64,7 @@ func TestHandleLine_UnparseableMessage_LoggedAtLogLevelOne(t *testing.T) {
 		t.Fatal("expected a registered session after login")
 	}
 
-	sess.handleLine("this is not valid json{{{")
+	sess.HandleLine("this is not valid json{{{")
 
 	got := buf.String()
 	if !strings.Contains(got, "sent unparseable message") {
@@ -93,7 +93,7 @@ func TestHandleLine_UnparseableMessage_LoggedAtLogLevelTwo(t *testing.T) {
 		t.Fatal("expected a registered session after login")
 	}
 
-	sess.handleLine("this is not valid json{{{")
+	sess.HandleLine("this is not valid json{{{")
 
 	got := buf.String()
 	if !strings.Contains(got, "sent unparseable message") {

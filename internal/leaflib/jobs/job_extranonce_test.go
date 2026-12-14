@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
@@ -89,7 +89,7 @@ func moneroFixtureTemplateWireBytes(t *testing.T, height uint64) []byte {
 // genuinely REAL, go-xmr-lib-parseable Monero templates: every
 // GetBlockTemplate call runs the real fixture bytes through the REAL
 // MoneroNodeClient.JobFromTemplateBytes, so the returned *Job carries
-// a real *moneroTemplateData, a real RawTemplateBlob, the real
+// a real *MoneroTemplateData, a real RawTemplateBlob, the real
 // reserved_offset, and this client's own real per-leaf instanceID
 // already stamped at reserved_offset+4 (monero_node.go's
 // stampInstanceID) -- exactly the shape a live leaf-solo/leaf-direct
@@ -334,7 +334,7 @@ func TestSharedTemplateDifferentSessionsGetDistinctExtraNonceStampedBlobs(t *tes
 
 // TestSharedTemplateStampedJobCarriesItsOwnTemplateData is the
 // explicit consistency proof required alongside the stamp itself: the
-// derived Job's own TemplateData.(*moneroTemplateData) must carry
+// derived Job's own TemplateData.(*MoneroTemplateData) must carry
 // EXACTLY the patched HashingBlob/TemplateBlob that job's
 // Header/RawTemplateBlob carry -- never the parent template's
 // originals.
@@ -354,9 +354,9 @@ func TestSharedTemplateStampedJobCarriesItsOwnTemplateData(t *testing.T) {
 		t.Fatalf("JobForSession: %v", err)
 	}
 
-	data, ok := job.TemplateData.(*moneroTemplateData)
+	data, ok := job.TemplateData.(*MoneroTemplateData)
 	if !ok || data == nil {
-		t.Fatalf("derived job's TemplateData does not hold a real *moneroTemplateData (%T)", job.TemplateData)
+		t.Fatalf("derived job's TemplateData does not hold a real *MoneroTemplateData (%T)", job.TemplateData)
 	}
 	if !bytes.Equal(data.HashingBlob, job.Header) {
 		t.Error("TemplateData.HashingBlob != job.Header -- the derived job's own TemplateData is not the extraNonce-stamped one")
@@ -575,7 +575,7 @@ func malformedMoneroTemplateJob() *Job {
 		Header:                  hashing,
 		BlockHash:               extraNonceTestPrevHash,
 		NetworkTargetDifficulty: 1 << 40,
-		TemplateData: &moneroTemplateData{
+		TemplateData: &MoneroTemplateData{
 			HashingBlob:    hashing,
 			TemplateBlob:   raw,
 			NonceOffset:    nonceOffset,
@@ -609,7 +609,7 @@ func TestSharedTemplateUnparseableBlobDegradesToUnstampedBytes(t *testing.T) {
 		Logger:           log.New(io.Discard, "", 0),
 	})
 	tpl := malformedMoneroTemplateJob()
-	jm.setSharedTemplate(tpl)
+	jm.invalidateAll(TemplateSourceLocal, tpl)
 
 	job, err := jm.JobForSession(context.Background(), "dead")
 	if err != nil {
@@ -664,7 +664,7 @@ func TestSharedTemplateUnparseableBlobDoesNotWedgeTheCircuitBreaker(t *testing.T
 		Algo:             poolpb.Algo_ALGO_RXM,
 		Logger:           log.New(io.Discard, "", 0),
 	})
-	jm.setSharedTemplate(malformedMoneroTemplateJob())
+	jm.invalidateAll(TemplateSourceLocal, malformedMoneroTemplateJob())
 
 	derivations := 4 * moneroblob.BreakerThreshold
 	for i := 0; i < derivations; i++ {
@@ -697,7 +697,7 @@ func TestSharedTemplateUnparseableBlobDoesNotWedgeTheCircuitBreaker(t *testing.T
 
 // TestSharedTemplateStampIsSkippedForNonMoneroTemplateData is the
 // no-regression guard for every non-Monero (Tari) and synthetic-test
-// shared template: when the template carries no *moneroTemplateData,
+// shared template: when the template carries no *MoneroTemplateData,
 // the derivation must take the EXACT pre-fix path, sharing the
 // template's own Header/RawTemplateBlob/TemplateData by reference with
 // no conversion attempt at all.
@@ -711,7 +711,7 @@ func TestSharedTemplateStampIsSkippedForNonMoneroTemplateData(t *testing.T) {
 		Height:          7,
 		Header:          []byte("not-a-monero-hashing-blob"),
 		RawTemplateBlob: []byte("not-a-monero-template-blob"),
-		TemplateData:    struct{ Some string }{Some: "definitely not *moneroTemplateData"},
+		TemplateData:    struct{ Some string }{Some: "definitely not *MoneroTemplateData"},
 		ReservedOffset:  0,
 	}
 	jm := NewJobManager(JobManagerConfig{
@@ -721,7 +721,7 @@ func TestSharedTemplateStampIsSkippedForNonMoneroTemplateData(t *testing.T) {
 		Algo:             poolpb.Algo_ALGO_RXM,
 		Logger:           log.New(io.Discard, "", 0),
 	})
-	jm.setSharedTemplate(tpl)
+	jm.invalidateAll(TemplateSourceLocal, tpl)
 
 	job, err := jm.JobForSession(context.Background(), "beef")
 	if err != nil {
@@ -783,7 +783,7 @@ func validStampableMoneroTemplateJob(t *testing.T) (*Job, *sharedTemplateGenerat
 		Height:          9_999_999,
 		Header:          hashingBlob,
 		RawTemplateBlob: rawTemplate,
-		TemplateData: &moneroTemplateData{
+		TemplateData: &MoneroTemplateData{
 			HashingBlob:    hashingBlob,
 			TemplateBlob:   rawTemplate,
 			NonceOffset:    39,
@@ -798,10 +798,10 @@ func validStampableMoneroTemplateJob(t *testing.T) (*Job, *sharedTemplateGenerat
 }
 
 // fakeNonMoneroTemplateData is a deliberately-distinct, obviously-
-// non-*moneroTemplateData concrete type, standing in for a real
+// non-*MoneroTemplateData concrete type, standing in for a real
 // Tari-shaped TemplateData landing on this Monero-only path by
 // mistake -- chosen so its %T-formatted type name
-// ("solo.fakeNonMoneroTemplateData") is unambiguous in the asserted
+// ("jobs.fakeNonMoneroTemplateData") is unambiguous in the asserted
 // log output.
 type fakeNonMoneroTemplateData struct{ notMonero string }
 
@@ -840,7 +840,7 @@ func TestExtraNonceStampedTemplateLogsNilTplOrGen(t *testing.T) {
 }
 
 // TestExtraNonceStampedTemplateLogsWrongTemplateDataType covers
-// dispatch-brief item 2: TemplateData not being a *moneroTemplateData
+// dispatch-brief item 2: TemplateData not being a *MoneroTemplateData
 // (a real Tari-shaped value, or a genuine nil) must log the actual
 // concrete Go type found via %T, so the two cases are distinguishable
 // from production logs.
@@ -855,7 +855,7 @@ func TestExtraNonceStampedTemplateLogsWrongTemplateDataType(t *testing.T) {
 			t.Fatal("expected ok=false")
 		}
 		got := buf.String()
-		if !strings.Contains(got, "solo.fakeNonMoneroTemplateData") {
+		if !strings.Contains(got, "jobs.fakeNonMoneroTemplateData") {
 			t.Fatalf("expected log output to name the actual concrete type via %%T, got:\n%s", got)
 		}
 	})

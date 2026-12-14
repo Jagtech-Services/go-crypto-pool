@@ -7,6 +7,7 @@ import (
 	"log"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib"
@@ -62,11 +63,10 @@ func newJitterTestSession(id string, interval time.Duration, connectedAt time.Ti
 		debugLogger: leaflib.NewDebugLogger(log.New(rec, "", 0), true),
 		logger:      log.New(rec, "", 0),
 	}
-	sess := &Session{
-		sessionID:   id,
-		server:      srv,
-		connectedAt: connectedAt,
-	}
+	sess := &Session{server: srv}
+	sess.SessionID = id
+	sess.ConnectedAt = connectedAt
+	sess.bind()
 	return sess, rec
 }
 
@@ -111,7 +111,7 @@ func TestVardiffInitialJitter_DesynchronizesSimultaneousSessions(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, sess *Session, rec *writeTimeRecorder) {
 			defer wg.Done()
-			go sess.runVardiffLoop(ctx)
+			go sess.RunVardiffLoop(ctx)
 
 			deadline := time.Now().Add(3 * interval)
 			for time.Now().Before(deadline) {
@@ -162,44 +162,32 @@ func TestVardiffInitialJitter_DesynchronizesSimultaneousSessions(t *testing.T) {
 	t.Logf("first-tick offsets spread across %v (min=%v, max=%v) for %d simultaneous sessions", spread, minOff, maxOff, n)
 }
 
-// TestVardiffSteadyStateCadenceUnaffectedByInitialJitter is the
-// required "cadence" regression proof: the initial jitter delay must
-// be a ONE-TIME phase shift only -- every SUBSEQUENT tick for a given
-// session must still be spaced exactly `interval` apart (matching
-// time.Ticker's own documented behavior), not re-randomized on every
-// tick.
+// Check the real session loop with virtual time. Delays scheduling the
+// test process must not count as variation in a miner's retarget period.
 func TestVardiffSteadyStateCadenceUnaffectedByInitialJitter(t *testing.T) {
-	const interval = 80 * time.Millisecond
-	const wantTicks = 5
-
-	sess, rec := newJitterTestSession("cadence", interval, time.Now().Add(-time.Hour))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go sess.runVardiffLoop(ctx)
-
-	deadline := time.Now().Add(time.Duration(wantTicks+2) * interval * 3)
-	for {
-		if len(rec.snapshot()) >= wantTicks {
-			break
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 80 * time.Millisecond
+		const wantTicks = 5
+		sess, rec := newJitterTestSession("cadence", interval, time.Now().Add(-time.Hour))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		go sess.RunVardiffLoop(ctx)
+		time.Sleep((wantTicks + 1) * interval)
+		synctest.Wait()
+		times := rec.snapshot()
+		if len(times) < wantTicks {
+			t.Fatalf("only observed %d of %d ticks", len(times), wantTicks)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("only observed %d/%d ticks within the deadline", len(rec.snapshot()), wantTicks)
+		if first := times[0].Sub(start); first < interval || first >= 2*interval {
+			t.Fatalf("first tick after %v, want one interval plus initial jitter", first)
 		}
-		time.Sleep(2 * time.Millisecond)
-	}
-
-	times := rec.snapshot()
-	// Skip the very first tick (its absolute position is randomized
-	// by the initial jitter) and check every gap BETWEEN subsequent
-	// ticks lands within a generous tolerance of the real configured
-	// interval.
-	const tolerance = interval / 2
-	for i := 2; i < wantTicks; i++ {
-		gap := times[i].Sub(times[i-1])
-		if gap < interval-tolerance || gap > interval+tolerance {
-			t.Errorf("tick %d->%d gap = %v, want ~%v (+/- %v) -- steady-state cadence must be unaffected by the one-time initial jitter", i-1, i, gap, interval, tolerance)
+		for i := 1; i < len(times); i++ {
+			if gap := times[i].Sub(times[i-1]); gap != interval {
+				t.Errorf("tick %d to %d took %v, want %v", i-1, i, gap, interval)
+			}
 		}
-	}
+	})
 }
 
 // TestMaybeRetarget_ConnSecondsFloorUnaffectedByJitter confirms
@@ -214,14 +202,14 @@ func TestVardiffSteadyStateCadenceUnaffectedByInitialJitter(t *testing.T) {
 // against that gate accidentally being weakened.
 func TestMaybeRetarget_ConnSecondsFloorUnaffectedByJitter(t *testing.T) {
 	sess, _ := newJitterTestSession("young", time.Minute, time.Now())
-	sess.currentDifficulty.Store(1000)
+	sess.CurrentDifficulty.Store(1000)
 	// A huge accept history that WOULD trigger a large retarget if
 	// the age gate weren't in place.
-	sess.hashesAccumulated.Store(1_000_000)
+	sess.HashesAccumulated.Store(1_000_000)
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
-	if got := sess.currentDifficulty.Load(); got != 1000 {
+	if got := sess.CurrentDifficulty.Load(); got != 1000 {
 		t.Errorf("expected no retarget for a session younger than RetargetInterval, difficulty changed to %d", got)
 	}
 }

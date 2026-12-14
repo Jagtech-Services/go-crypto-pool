@@ -119,10 +119,10 @@ func TestProxyLogin_FixedDiffSuffixIsHonoredAsStartingDifficulty(t *testing.T) {
 	if got := sess.Identity().Address; got != realProxyTestXMRAddress {
 		t.Errorf("session address = %q, want the STRIPPED address %q (never the raw login string)", got, realProxyTestXMRAddress)
 	}
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested fixed 50000 (not the port tier's %d)", got, portStartDiff)
 	}
-	if !sess.fixedDiff.Load() {
+	if !sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = false, want true for an ordinary (non-XNP) miner's explicit +diff request")
 	}
 	if got, want := resp.Result.Job.Target, leaflib.DiffToTargetHex(50000); got != want {
@@ -154,12 +154,12 @@ func TestProxyLogin_FixedDiffSuffixIsStillSubjectToPoolDiffCap(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != poolTargetDiff {
+	if got := sess.CurrentDifficulty.Load(); got != poolTargetDiff {
 		t.Fatalf("session currentDifficulty = %d, want it capped down to the pool's own target_diff %d -- the parsed fixed difficulty must feed the EXISTING cap logic, not bypass it", got, poolTargetDiff)
 	}
 	// Still a fixed-difficulty session: a capped request is still a
 	// request (mirrors solo's own clamped-but-still-fixed assertion).
-	if !sess.fixedDiff.Load() {
+	if !sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = false, want true (a capped +diff request is still a fixed-difficulty request)")
 	}
 	if got, want := resp.Result.Job.Target, leaflib.DiffToTargetHex(poolTargetDiff); got != want {
@@ -199,7 +199,7 @@ func TestProxyLogin_FixedDiffSuffixIsStillSubjectToForcedFloor(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != operatorFloor {
+	if got := sess.CurrentDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("session currentDifficulty = %d, want the operator's forced floor %d to outrank the miner's own lower +50000 request", got, operatorFloor)
 	}
 }
@@ -217,7 +217,7 @@ func TestProxyLogin_TooManyPlusOptionsIsRejected(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if sess != nil && sess.loggedIn.Load() {
+	if sess != nil && sess.LoggedIn.Load() {
 		t.Fatal("BUG: a rejected login established logged-in session state")
 	}
 	if got, want := solo.ErrTooManyLoginOptions.Error(), "Too many options in the login field"; got != want {
@@ -242,7 +242,7 @@ func TestProxyLogin_EmptyStrippedAddressIsRejected(t *testing.T) {
 			if want := "invalid address provided, please use a valid address"; errMsg != want {
 				t.Errorf("login error = %q, want %q", errMsg, want)
 			}
-			if sess := h.onlySession(); sess != nil && sess.loggedIn.Load() {
+			if sess := h.onlySession(); sess != nil && sess.LoggedIn.Load() {
 				t.Fatal("BUG: a rejected login established logged-in session state")
 			}
 		})
@@ -279,10 +279,10 @@ func TestProxyLogin_XNPProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *te
 	}
 	// The operator's requested value IS the starting difficulty --
 	// only the permanent pin is withheld.
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000 as the STARTING difficulty", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: an XNP-proxy session was permanently pinned by its login-time +diff suffix -- legacy's proxyAddressList clause exists precisely so an aggregating proxy keeps getting retargeted")
 	}
 
@@ -296,17 +296,17 @@ func TestProxyLogin_XNPProxyFixedDiffSuffixStartsThereButStaysRetargetable(t *te
 	// test used to assert (199980, clamped to 75000).
 	// maybeRetarget runs on its own goroutine because it WILL produce
 	// a real job push needing a concurrent reader on the net.Pipe.
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
 
-	if got := sess.currentDifficulty.Load(); got != 66660 {
+	if got := sess.CurrentDifficulty.Load(); got != 66660 {
 		t.Fatalf("currentDifficulty = %d, want 66660 (10s forced target time) -- vardiff must remain fully live for an XNP-proxy session", got)
 	}
 	if want := leaflib.DiffToTargetHex(66660); push.Params.Target != want {
@@ -352,10 +352,10 @@ func TestProxyLogin_OrdinaryMinerFixedDiffSuffixIsStillPermanentlyPinned(t *test
 			}
 
 			sess := h.onlySession()
-			if !sess.fixedDiff.Load() {
+			if !sess.FixedDiff.Load() {
 				t.Fatalf("BUG (regression): a NON-XNP session's +diff request lost its permanent fixed-diff pin; agent %q must not be treated as an XNP proxy", agent)
 			}
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Errorf("session currentDifficulty = %d, want the requested fixed 50000", got)
 			}
 
@@ -363,19 +363,19 @@ func TestProxyLogin_OrdinaryMinerFixedDiffSuffixIsStillPermanentlyPinned(t *test
 			// be produced -- maybeRetarget's own pushJob would block
 			// on a reader that isn't there, so a hang here would
 			// itself be the bug being tested for.
-			sess.connectedAt = time.Now().Add(-90 * time.Second)
-			sess.hashesAccumulated.Store(600_000)
-			sess.maybeRetarget()
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+			sess.HashesAccumulated.Store(600_000)
+			sess.MaybeRetarget()
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Fatalf("BUG (regression): a NON-XNP fixed-difficulty session was retargeted to %d", got)
 			}
 
 			// Also exercise the zero-accept-history branch (the 10%
 			// idle reduction), which is the path a genuinely idle
 			// fixed-difficulty miner would otherwise hit every tick.
-			sess.hashesAccumulated.Store(0)
-			sess.maybeRetarget()
-			if got := sess.currentDifficulty.Load(); got != 50000 {
+			sess.HashesAccumulated.Store(0)
+			sess.MaybeRetarget()
+			if got := sess.CurrentDifficulty.Load(); got != 50000 {
 				t.Fatalf("BUG (regression): a NON-XNP fixed-difficulty session was retargeted (idle-reduction path) to %d", got)
 			}
 		})
@@ -413,10 +413,10 @@ func TestProxyLogin_WrongCaseXNPAgentIsUnpinnedByXNPCarveOutDirectly(t *testing.
 	}
 
 	sess := h.onlySession()
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000 as the STARTING difficulty", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Fatal("BUG: a wrong-case XNP agent (now matched directly by solo.IsXNPProxyAgent) must be unpinned via XNPProxyExemptFromFixedDiffPin, not left permanently pinned")
 	}
 }
@@ -453,24 +453,24 @@ func TestProxyLogin_OrdinaryLoginVardiffIsStillFullyLive(t *testing.T) {
 	if got := sess.Identity().PaymentID; got != "" {
 		t.Errorf("session paymentID = %q, want empty", got)
 	}
-	if sess.fixedDiff.Load() {
+	if sess.FixedDiff.Load() {
 		t.Error("session fixedDiff = true, want false for an ordinary login")
 	}
-	if got := sess.currentDifficulty.Load(); got != 1000 {
+	if got := sess.CurrentDifficulty.Load(); got != 1000 {
 		t.Errorf("session currentDifficulty = %d, want the port tier's configured 1000", got)
 	}
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	push := c.recvJobPush()
 	<-done
 
-	if got := sess.currentDifficulty.Load(); got != 1500 {
+	if got := sess.CurrentDifficulty.Load(); got != 1500 {
 		t.Fatalf("currentDifficulty = %d, want 1500 -- vardiff must remain fully live for a non-fixed-difficulty session", got)
 	}
 	if want := leaflib.DiffToTargetHex(1500); push.Params.Target != want {
@@ -593,7 +593,7 @@ func TestProxyLogin_CombinedSuffixesAreAllHonored(t *testing.T) {
 	if got := sess.Identity().Worker; got != "myrig01" {
 		t.Errorf("session worker = %q, want %q", got, "myrig01")
 	}
-	if got := sess.currentDifficulty.Load(); got != 50000 {
+	if got := sess.CurrentDifficulty.Load(); got != 50000 {
 		t.Errorf("session currentDifficulty = %d, want the requested 50000", got)
 	}
 }
@@ -638,7 +638,7 @@ func TestProxyLogin_BanCacheIsKeyedOnTheStrippedAddress(t *testing.T) {
 			if want := "this address is banned from this pool"; errMsg != want {
 				t.Fatalf("BAN EVASION or wrong rejection for login %q: error = %q, want %q -- the ban lookup must use the STRIPPED address", realProxyTestXMRAddress+suffix, errMsg, want)
 			}
-			if sess := h.onlySession(); sess != nil && sess.loggedIn.Load() {
+			if sess := h.onlySession(); sess != nil && sess.LoggedIn.Load() {
 				t.Fatal("BUG: a banned login established logged-in session state")
 			}
 		})
@@ -673,10 +673,53 @@ func TestProxyLogin_ForcedFloorCacheIsKeyedOnTheStrippedAddress(t *testing.T) {
 	}
 
 	sess := h.onlySession()
-	if got := sess.forcedMinDifficulty.Load(); got != operatorFloor {
+	if got := sess.ForcedMinDifficulty.Load(); got != operatorFloor {
 		t.Fatalf("session forcedMinDifficulty = %d, want the operator's floor %d found under the STRIPPED address key", got, operatorFloor)
 	}
-	if got := sess.currentDifficulty.Load(); got != operatorFloor {
+	if got := sess.CurrentDifficulty.Load(); got != operatorFloor {
 		t.Errorf("session currentDifficulty = %d, want the forced floor %d", got, operatorFloor)
+	}
+}
+
+func TestGenericProxyFixedDifficultyAndRelogin(t *testing.T) {
+	h := newHarness(t, leaflib.VardiffConfig{RetargetInterval: time.Hour}, 0)
+	h.source.setTemplate(poolTemplateWithTargetDiff(1_000_000))
+	c, _ := h.connectAtDifficulty(1000)
+	resp := c.loginWithFields(t, realProxyTestXMRAddress+"+50000", "rig1", "", "other-proxy/1")
+	sess := h.onlySession()
+	if !sess.FixedDiff.Load() || sess.CurrentDifficulty.Load() != 50000 {
+		t.Fatal("generic downstream proxy lost its fixed difficulty")
+	}
+	oldID := resp.Result.Job.JobID
+	if _, ok := sess.OwnJob(oldID); !ok {
+		t.Fatal("missing initial job")
+	}
+	c.loginWithFields(t, realProxyTestXMRAddress, "rig2", "", "XMRig/6")
+	if sess.FixedDiff.Load() {
+		t.Fatal("previous identity's pin survived re-login")
+	}
+	if _, ok := sess.OwnJob(oldID); ok {
+		t.Fatal("previous identity's job survived re-login")
+	}
+}
+
+func TestSameHeightUpstreamGenerationInvalidatesReusedID(t *testing.T) {
+	h := newHarness(t, leaflib.VardiffConfig{RetargetInterval: time.Hour}, 0)
+	h.server.SetMinUnsolicitedPushInterval(time.Hour)
+	template := poolTemplateWithTargetDiff(100000)
+	template.Generation = 1
+	h.source.setTemplate(template)
+	c, _ := h.connect()
+	previous := c.login(t, "miner").Result.Job.JobID
+	for gen := uint64(2); gen <= 3; gen++ {
+		next := poolTemplateWithTargetDiff(100000)
+		next.Generation = gen
+		h.source.setTemplate(next)
+		push := c.recvJobPush()
+		job, ok := h.onlySession().OwnJob(push.Params.JobID)
+		if !ok || job.ID == previous || job.TemplateGeneration != gen {
+			t.Fatalf("generation %d was not delivered", gen)
+		}
+		previous = job.ID
 	}
 }

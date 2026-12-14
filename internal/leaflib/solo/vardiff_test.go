@@ -317,12 +317,12 @@ func TestSessionSkipsRetargetUnderRetargetInterval(t *testing.T) {
 
 	// Simulate a huge accept history that WOULD trigger a large
 	// retarget if the age gate weren't in place.
-	sess.hashesAccumulated.Store(1_000_000)
-	sess.connectedAt = time.Now() // "just connected"
+	sess.HashesAccumulated.Store(1_000_000)
+	sess.ConnectedAt = time.Now() // "just connected"
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
-	if got := sess.currentDifficulty.Load(); got != 1000 {
+	if got := sess.CurrentDifficulty.Load(); got != 1000 {
 		t.Errorf("expected no retarget for a session younger than RetargetInterval, difficulty changed to %d", got)
 	}
 }
@@ -346,8 +346,8 @@ func TestSessionRetargetsAfterIntervalAndPushesNewJob(t *testing.T) {
 	// history that computes to a real (non-dead-zone) change:
 	// hashes=600000 over connSeconds=60(ish), targetTime=30 ->
 	// (600000/60)*30 = 300000, step-clamped to 1000*1.5=1500.
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600000)
 
 	// net.Pipe() is fully synchronous: a Write on one end blocks until
 	// the other end actually calls Read. maybeRetarget's pushJob does
@@ -360,13 +360,13 @@ func TestSessionRetargetsAfterIntervalAndPushesNewJob(t *testing.T) {
 	retargetDone := make(chan struct{})
 	go func() {
 		defer close(retargetDone)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 
 	// The pushed job must carry the new difficulty as its target.
 	jobPush := c.recvJobPush()
 	<-retargetDone
-	if got := sess.currentDifficulty.Load(); got != 1500 {
+	if got := sess.CurrentDifficulty.Load(); got != 1500 {
 		t.Fatalf("currentDifficulty = %d, want 1500 after retarget", got)
 	}
 	wantTarget := diffToTargetHex(1500)
@@ -397,7 +397,7 @@ func TestSessionMaybeRetargetIsNoopWhenUnchanged(t *testing.T) {
 	})
 	c, sess := h.connectAndLogin("addr-nochange")
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
 	// hashes=2000, connSeconds~=90, targetTime=30 -> (2000/90)*30 =
 	// 666 (integer division), well within ±5% dead zone territory is
 	// NOT guaranteed generically across timing jitter, so instead pin
@@ -406,11 +406,11 @@ func TestSessionMaybeRetargetIsNoopWhenUnchanged(t *testing.T) {
 	// exactly (curDiff itself), landing in the dead zone regardless of
 	// small timing jitter in connSeconds (90 vs 91 barely moves the
 	// integer-divided result).
-	sess.hashesAccumulated.Store(3000)
+	sess.HashesAccumulated.Store(3000)
 
-	sess.maybeRetarget()
+	sess.MaybeRetarget()
 
-	if got := sess.currentDifficulty.Load(); got != 1000 {
+	if got := sess.CurrentDifficulty.Load(); got != 1000 {
 		t.Errorf("expected no change, currentDifficulty = %d", got)
 	}
 
@@ -450,12 +450,12 @@ func TestTwoSessionsRetargetIndependently(t *testing.T) {
 	}
 
 	// Session A: high accept rate -> difficulty goes UP.
-	sessA.connectedAt = time.Now().Add(-90 * time.Second)
-	sessA.hashesAccumulated.Store(600000) // -> step-clamped to 1500
+	sessA.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sessA.HashesAccumulated.Store(600000) // -> step-clamped to 1500
 
 	// Session B: zero accepted shares -> 10% reduction fallback.
-	sessB.connectedAt = time.Now().Add(-90 * time.Second)
-	sessB.hashesAccumulated.Store(0) // -> 1000*0.9 = 900
+	sessB.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sessB.HashesAccumulated.Store(0) // -> 1000*0.9 = 900
 
 	// Both retargets do a real, blocking mc.Write via pushJob (see
 	// TestSessionRetargetsAfterIntervalAndPushesNewJob's comment on
@@ -464,8 +464,8 @@ func TestTwoSessionsRetargetIndependently(t *testing.T) {
 	// strictly before them).
 	doneA := make(chan struct{})
 	doneB := make(chan struct{})
-	go func() { defer close(doneA); sessA.maybeRetarget() }()
-	go func() { defer close(doneB); sessB.maybeRetarget() }()
+	go func() { defer close(doneA); sessA.MaybeRetarget() }()
+	go func() { defer close(doneB); sessB.MaybeRetarget() }()
 
 	// Each session must have received exactly its OWN job push, with
 	// its OWN new difficulty — not the other session's.
@@ -474,13 +474,13 @@ func TestTwoSessionsRetargetIndependently(t *testing.T) {
 	<-doneA
 	<-doneB
 
-	if got := sessA.currentDifficulty.Load(); got != 1500 {
+	if got := sessA.CurrentDifficulty.Load(); got != 1500 {
 		t.Errorf("session A currentDifficulty = %d, want 1500", got)
 	}
-	if got := sessB.currentDifficulty.Load(); got != 900 {
+	if got := sessB.CurrentDifficulty.Load(); got != 900 {
 		t.Errorf("session B currentDifficulty = %d, want 900", got)
 	}
-	if sessA.currentDifficulty.Load() == sessB.currentDifficulty.Load() {
+	if sessA.CurrentDifficulty.Load() == sessB.CurrentDifficulty.Load() {
 		t.Fatal("expected the two sessions to retarget to DIFFERENT difficulties independently")
 	}
 
@@ -516,14 +516,14 @@ func TestRetargetOnlyPushesAffectedSessionNotOthers(t *testing.T) {
 	clientBystander, sessBystander := h.connectAndLogin("addr-bystander")
 	_ = sessBystander
 
-	sessAffected.connectedAt = time.Now().Add(-90 * time.Second)
-	sessAffected.hashesAccumulated.Store(600000) // triggers a real change
+	sessAffected.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sessAffected.HashesAccumulated.Store(600000) // triggers a real change
 
 	// maybeRetarget's pushJob does a real, blocking mc.Write (see
 	// TestSessionRetargetsAfterIntervalAndPushesNewJob's comment on
 	// net.Pipe()'s synchronous semantics) -- run it concurrently with
 	// the read below rather than strictly before it.
-	go sessAffected.maybeRetarget()
+	go sessAffected.MaybeRetarget()
 
 	// Affected session gets its job push.
 	push := clientAffected.recvJobPush()

@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ import (
 // tests below (TestJobManagerAdopts*/TestJobManagerLocal*): height and
 // paddingBytes (via Block.Header.Pow.PowData) are the two knobs these
 // tests need to control a candidate's (height, real-serialized-size)
-// pair precisely, mirroring the real shape tariJobFromResult requires
+// pair precisely, mirroring the real shape TariJobFromResult requires
 // (a populated Block/Header chain).
 func syntheticTariResultForAdoptionTest(height uint64, paddingBytes int) *tari_generated.GetNewBlockResult {
 	return &tari_generated.GetNewBlockResult{

@@ -61,7 +61,7 @@ func TestReloginTracksIdentityHistoryAndMetric(t *testing.T) {
 	if firstIdentity.Worker != "rig1" {
 		t.Fatalf("first identity worker = %q, want %q", firstIdentity.Worker, "rig1")
 	}
-	if got := sess.loginHistory.Len(); got != 0 {
+	if got := sess.LoginHistory.Len(); got != 0 {
 		t.Fatalf("BUG: login history has %d entries after a single, ordinary login, want 0", got)
 	}
 	if got := testutil.ToFloat64(h.metrics.ReloginTotal); got != 0 {
@@ -86,7 +86,7 @@ func TestReloginTracksIdentityHistoryAndMetric(t *testing.T) {
 	}
 
 	// (b) the history ring contains the FIRST login's identity.
-	hist := sess.loginHistory.Snapshot()
+	hist := sess.LoginHistory.Snapshot()
 	if len(hist) != 1 {
 		t.Fatalf("login history has %d entries after one re-login, want exactly 1", len(hist))
 	}
@@ -100,7 +100,7 @@ func TestReloginTracksIdentityHistoryAndMetric(t *testing.T) {
 	}
 
 	// reloginDetected is sticky -- confirm it stayed set.
-	if !sess.reloginDetected.Load() {
+	if !sess.ReloginDetected.Load() {
 		t.Error("reloginDetected must be true after a real re-login")
 	}
 }
@@ -125,10 +125,10 @@ func TestReloginTotalIncrementsOncePerReloginEventNotPerLogin(t *testing.T) {
 	if got := testutil.ToFloat64(h.metrics.ReloginTotal); got != 2 {
 		t.Fatalf("leaf_relogin_total after 2nd re-login = %v, want 2 (must count every re-login EVENT, not just the first)", got)
 	}
-	if got := sess.loginHistory.Len(); got != 2 {
+	if got := sess.LoginHistory.Len(); got != 2 {
 		t.Fatalf("login history has %d entries after 2 re-logins, want 2", got)
 	}
-	if !sess.reloginDetected.Load() {
+	if !sess.ReloginDetected.Load() {
 		t.Error("reloginDetected must still be true")
 	}
 }
@@ -142,16 +142,16 @@ func TestSingleLoginLeavesReloginCounterAndHistoryEmpty(t *testing.T) {
 	sessionID, _ := login(t, h.testHarness, "relogin-none")
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.loginHistory.Len(); got != 0 {
+	if got := sess.LoginHistory.Len(); got != 0 {
 		t.Errorf("login history has %d entries after a single login, want 0", got)
 	}
-	if sess.reloginDetected.Load() {
+	if sess.ReloginDetected.Load() {
 		t.Error("reloginDetected must be false after a single login")
 	}
 	if got := testutil.ToFloat64(h.metrics.ReloginTotal); got != 0 {
 		t.Errorf("leaf_relogin_total = %v after a single login, want 0", got)
 	}
-	if got := sess.forcedTargetTime.Load(); got != 0 {
+	if got := sess.ForcedTargetTime.Load(); got != 0 {
 		t.Errorf("forcedTargetTime = %d after a single, non-proxy login, want 0", got)
 	}
 }
@@ -166,10 +166,10 @@ func TestGenericProxyAgentForcesTargetTimeImmediatelyAtLogin(t *testing.T) {
 	sessionID, _ := loginWithAgent(t, h.testHarness, "generic-proxy-forced-target", "SomeProxyThing/1.0")
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.forcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
+	if got := sess.ForcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
 		t.Fatalf("forcedTargetTime = %d after a single generic-proxy-agent login, want %d", got, proxyForcedTargetTimeSeconds)
 	}
-	if sess.reloginDetected.Load() {
+	if sess.ReloginDetected.Load() {
 		t.Fatal("BUG: reloginDetected must be false -- this session never re-logged in, forcedTargetTime must come from the agent-string path alone")
 	}
 }
@@ -181,7 +181,7 @@ func TestXNPProxyAgentForcesTargetTimeImmediatelyAtLogin(t *testing.T) {
 	sessionID, _ := loginWithAgent(t, h.testHarness, "xnp-proxy-forced-target", xnpProxyTestAgent)
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.forcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
+	if got := sess.ForcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
 		t.Fatalf("forcedTargetTime = %d after a single XNP-agent login, want %d", got, proxyForcedTargetTimeSeconds)
 	}
 }
@@ -197,7 +197,7 @@ func TestReloginAloneForcesTargetTimeForOrdinaryAgent(t *testing.T) {
 	sessionID, _ := login(t, h.testHarness, "relogin-forces-target") // ordinary "XMRig/6.21.0" agent, see login()'s own doc comment
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.forcedTargetTime.Load(); got != 0 {
+	if got := sess.ForcedTargetTime.Load(); got != 0 {
 		t.Fatalf("forcedTargetTime = %d after a single ordinary-agent login, want 0", got)
 	}
 
@@ -206,7 +206,7 @@ func TestReloginAloneForcesTargetTimeForOrdinaryAgent(t *testing.T) {
 		t.Fatalf("re-login failed: status=%q", resp.Result.Status)
 	}
 
-	if got := sess.forcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
+	if got := sess.ForcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
 		t.Fatalf("forcedTargetTime = %d after a re-login with an ordinary, never-proxy-matching agent, want %d (the relogin-alone behavioral signal)", got, proxyForcedTargetTimeSeconds)
 	}
 }
@@ -229,12 +229,12 @@ func TestMaybeRetargetUsesForcedTargetTimeNotConfiguredTargetTime(t *testing.T) 
 	sessionID, _ := loginWithAgent(t, h.testHarness, "forced-target-retarget", xnpProxyTestAgent)
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.forcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
+	if got := sess.ForcedTargetTime.Load(); got != proxyForcedTargetTimeSeconds {
 		t.Fatalf("forcedTargetTime = %d, want %d", got, proxyForcedTargetTimeSeconds)
 	}
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
 	// Overridden away from the port tier's default starting
 	// difficulty specifically so the 10s-target and 30s-target
 	// computations land on two DIFFERENT results below (at the
@@ -242,9 +242,9 @@ func TestMaybeRetargetUsesForcedTargetTimeNotConfiguredTargetTime(t *testing.T) 
 	// 1.5x-step-limit-clamped value, which would prove nothing) --
 	// same fixture math as xnp_fixeddiff_escape_test.go's own
 	// analogous proxy-retarget assertions.
-	sess.currentDifficulty.Store(50000)
+	sess.CurrentDifficulty.Store(50000)
 
-	curDiff := sess.currentDifficulty.Load()
+	curDiff := sess.CurrentDifficulty.Load()
 	const connSeconds = 90
 	const hashes = 600_000
 
@@ -260,14 +260,14 @@ func TestMaybeRetargetUsesForcedTargetTimeNotConfiguredTargetTime(t *testing.T) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	if changed10 {
 		h.recvRaw() // the retarget push -- drain it so maybeRetarget's goroutine can complete the write.
 	}
 	<-done
 
-	got := sess.currentDifficulty.Load()
+	got := sess.CurrentDifficulty.Load()
 	if got != want10 {
 		t.Errorf("post-retarget currentDifficulty = %d, want %d (the 10s-forced-target-time result)", got, want10)
 	}
@@ -291,29 +291,29 @@ func TestOrdinarySessionRetargetsWithConfiguredTargetTimeUnchanged(t *testing.T)
 	sessionID, _ := login(t, h.testHarness, "ordinary-no-proxy-signal")
 	sess := sessionByID(t, h.testHarness, sessionID)
 
-	if got := sess.forcedTargetTime.Load(); got != 0 {
+	if got := sess.ForcedTargetTime.Load(); got != 0 {
 		t.Fatalf("forcedTargetTime = %d for an ordinary session, want 0", got)
 	}
 
-	sess.connectedAt = time.Now().Add(-90 * time.Second)
-	sess.hashesAccumulated.Store(600_000)
-	curDiff := sess.currentDifficulty.Load()
+	sess.ConnectedAt = time.Now().Add(-90 * time.Second)
+	sess.HashesAccumulated.Store(600_000)
+	curDiff := sess.CurrentDifficulty.Load()
 	want, changed := computeRetarget(curDiff, 600_000, 90, 30, h.server.vardiff.MinDifficulty, h.server.vardiff.MaxDifficulty)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.maybeRetarget()
+		sess.MaybeRetarget()
 	}()
 	if changed {
 		h.recvRaw()
 	}
 	<-done
 
-	if got := sess.currentDifficulty.Load(); got != want {
+	if got := sess.CurrentDifficulty.Load(); got != want {
 		t.Errorf("post-retarget currentDifficulty = %d, want %d (cfg.TargetTime=30, unchanged)", got, want)
 	}
-	if got := sess.forcedTargetTime.Load(); got != 0 {
+	if got := sess.ForcedTargetTime.Load(); got != 0 {
 		t.Errorf("forcedTargetTime = %d after a retarget tick on an ordinary session, want 0 (still unset)", got)
 	}
 }

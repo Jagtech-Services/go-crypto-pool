@@ -1,5 +1,5 @@
 // Copyright and license: see repository LICENSE (MIT).
-package solo
+package jobs
 
 import (
 	"bytes"
@@ -16,20 +16,20 @@ import (
 
 // TestTariJobFromResult_JobIDsAreRandomNotContentDerived is the direct
 // regression test for the "SHA3X was only accidentally safe" finding:
-// tariJobFromResult used to derive job.ID from result.GetBlockHash()
+// TariJobFromResult used to derive job.ID from result.GetBlockHash()
 // alone (jobIDFromBlockHash). That happened to almost always produce
 // distinct IDs in production only because GRPCNodeClient.
 // buildCoinbaseExtra randomizes coinbase-extra (and therefore
 // BlockHash) on every real call -- an INCIDENTAL side effect, not a
-// designed guarantee (see tariJobFromResult's doc comment) -- and it
+// designed guarantee (see TariJobFromResult's doc comment) -- and it
 // provided ZERO real protection against the confirmed RXM case where
 // two genuinely different templates DO share their content-derived
 // prefix (monero_node.go's GetBlockTemplate doc comment). This test
-// calls tariJobFromResult twice with a byte-IDENTICAL
+// calls TariJobFromResult twice with a byte-IDENTICAL
 // *tari_generated.GetNewBlockResult (same BlockHash, same Height,
 // same everything) and requires the two returned *Job's IDs to still
 // be distinct -- which only holds now that job.ID is minted via
-// newRandomHexID instead.
+// leaflib.NewRandomHexID instead.
 func TestTariJobFromResult_JobIDsAreRandomNotContentDerived(t *testing.T) {
 	blockHash := bytes.Repeat([]byte{0xAB}, 32)
 	result := &tari_generated.GetNewBlockResult{
@@ -41,13 +41,13 @@ func TestTariJobFromResult_JobIDsAreRandomNotContentDerived(t *testing.T) {
 		MinerData: &tari_generated.MinerData{TargetDifficulty: 1000},
 	}
 
-	job1, err := tariJobFromResult(result, poolpb.Algo_ALGO_SHA3X)
+	job1, err := TariJobFromResult(result, poolpb.Algo_ALGO_SHA3X)
 	if err != nil {
-		t.Fatalf("tariJobFromResult (1st call): %v", err)
+		t.Fatalf("TariJobFromResult (1st call): %v", err)
 	}
-	job2, err := tariJobFromResult(result, poolpb.Algo_ALGO_SHA3X)
+	job2, err := TariJobFromResult(result, poolpb.Algo_ALGO_SHA3X)
 	if err != nil {
-		t.Fatalf("tariJobFromResult (2nd call): %v", err)
+		t.Fatalf("TariJobFromResult (2nd call): %v", err)
 	}
 
 	if !bytes.Equal(job1.BlockHash, job2.BlockHash) {
@@ -57,7 +57,7 @@ func TestTariJobFromResult_JobIDsAreRandomNotContentDerived(t *testing.T) {
 		t.Fatalf("test premise violated: job1.Height != job2.Height")
 	}
 	if job1.ID == job2.ID {
-		t.Fatalf("job1.ID == job2.ID (%q) for two tariJobFromResult calls with byte-identical BlockHash/Height -- job_id must be a purely random, opaque token, never content-derived", job1.ID)
+		t.Fatalf("job1.ID == job2.ID (%q) for two TariJobFromResult calls with byte-identical BlockHash/Height -- job_id must be a purely random, opaque token, never content-derived", job1.ID)
 	}
 	if job1.ID == "" || job2.ID == "" {
 		t.Fatalf("job1.ID=%q job2.ID=%q -- job.ID must never be empty", job1.ID, job2.ID)
@@ -518,10 +518,10 @@ func TestMoneroHashingBlobForXNPSubmit_RoundTripsWithRealFixture(t *testing.T) {
 	// package's own real xmrig production capture -- see
 	// session_test.go's xmrigCaptureNonce) must also have been
 	// applied to the FINAL returned hashing blob, at whatever offset
-	// parseMoneroBlockHeaderNonceOffset finds for it.
-	nonceOffset, err := parseMoneroBlockHeaderNonceOffset(hashingBlob)
+	// ParseMoneroBlockHeaderNonceOffset finds for it.
+	nonceOffset, err := ParseMoneroBlockHeaderNonceOffset(hashingBlob)
 	if err != nil {
-		t.Fatalf("parseMoneroBlockHeaderNonceOffset on the returned hashing blob: %v", err)
+		t.Fatalf("ParseMoneroBlockHeaderNonceOffset on the returned hashing blob: %v", err)
 	}
 	wantNonce := make([]byte, 4)
 	binary.LittleEndian.PutUint32(wantNonce, 0x818d1a00)
