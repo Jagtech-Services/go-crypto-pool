@@ -277,23 +277,22 @@ type PendingBlock struct {
 	MergeMineChain *string
 }
 
-// PendingBlocks returns every blocks row with valid = TRUE AND
-// unlocked = FALSE for the given algo, oldest (lowest id) first — the
-// unlocker's poll loop calls this once per configured algo on every
-// tick. algo is validated the same way InsertBlock's is; an invalid
-// algo is a caller bug, not a legitimate "no rows" outcome, so it is
-// reported as an error rather than silently returning an empty slice.
-func (r *Repository) PendingBlocks(ctx context.Context, algo string) ([]PendingBlock, error) {
+// PendingBlocks returns valid, locked blocks for one algorithm and
+// network, oldest ID first. Both legs of an RXM find are included.
+func (r *Repository) PendingBlocks(ctx context.Context, algo, network string) ([]PendingBlock, error) {
 	if err := ValidateAlgo(algo); err != nil {
+		return nil, err
+	}
+	if err := ValidateNetwork(network); err != nil {
 		return nil, err
 	}
 
 	const stmt = `
 		SELECT id, algo, network, pool_type, hash, height, difficulty, value, inserted_at, merge_mine_chain
 		FROM blocks
-		WHERE algo = $1 AND valid = TRUE AND unlocked = FALSE
+		WHERE algo = $1 AND network = $2 AND valid = TRUE AND unlocked = FALSE
 		ORDER BY id ASC`
-	rows, err := r.pool.Query(ctx, stmt, algo)
+	rows, err := r.pool.Query(ctx, stmt, algo, network)
 	if err != nil {
 		return nil, fmt.Errorf("db: querying pending blocks: %w", err)
 	}
@@ -369,14 +368,13 @@ type PayoutShare struct {
 	PaymentID      *string
 }
 
-// SharesAtHeight returns every `shares` row for (algo, poolType,
-// height), newest share_timestamp first — the real-schema equivalent
-// of nodejs-pool-sxmr's `SELECT * FROM shares WHERE block_height = ?
-// order by time desc`, scoped by this schema's algo/pool_type
-// partition columns instead of a post-hoc pool_type filter (see
-// internal/backend/payout's doc comment for why that's equivalent).
-func (r *Repository) SharesAtHeight(ctx context.Context, algo, poolType string, height int64) ([]PayoutShare, error) {
+// SharesAtHeight returns shares at one height for the requested algorithm,
+// network and pool type, newest first. Networks share the same partitions.
+func (r *Repository) SharesAtHeight(ctx context.Context, algo, network, poolType string, height int64) ([]PayoutShare, error) {
 	if err := ValidateAlgo(algo); err != nil {
+		return nil, err
+	}
+	if err := ValidateNetwork(network); err != nil {
 		return nil, err
 	}
 	if err := ValidatePoolType(poolType); err != nil {
@@ -386,9 +384,9 @@ func (r *Repository) SharesAtHeight(ctx context.Context, algo, poolType string, 
 	const stmt = `
 		SELECT shares, payment_address, payment_id
 		FROM shares
-		WHERE algo = $1 AND pool_type = $2 AND block_height = $3
+		WHERE algo = $1 AND network = $2 AND pool_type = $3 AND block_height = $4
 		ORDER BY share_timestamp DESC`
-	rows, err := r.pool.Query(ctx, stmt, algo, poolType, height)
+	rows, err := r.pool.Query(ctx, stmt, algo, network, poolType, height)
 	if err != nil {
 		return nil, fmt.Errorf("db: querying shares at height %d: %w", height, err)
 	}
@@ -408,27 +406,24 @@ func (r *Repository) SharesAtHeight(ctx context.Context, algo, poolType string, 
 	return out, nil
 }
 
-// SoloShare returns the single found_block=TRUE SOLO row for (algo,
-// height) — the real-schema equivalent of nodejs-pool-sxmr's `SELECT *
-// FROM shares WHERE block_height = ? AND found_block IS TRUE LIMIT 1`,
-// additionally scoped to algo (see internal/backend/payout's doc
-// comment: this schema partitions by algo, legacy's commingled table
-// did not). found is false, with no error, when no such row exists yet
-// — an expected state for a block that hasn't been fully processed,
-// not a caller error.
-func (r *Repository) SoloShare(ctx context.Context, algo string, height int64) (PayoutShare, bool, error) {
+// SoloShare returns the latest SOLO finder for this algorithm, network
+// and height. The found result is false if no matching share exists yet.
+func (r *Repository) SoloShare(ctx context.Context, algo, network string, height int64) (PayoutShare, bool, error) {
 	if err := ValidateAlgo(algo); err != nil {
+		return PayoutShare{}, false, err
+	}
+	if err := ValidateNetwork(network); err != nil {
 		return PayoutShare{}, false, err
 	}
 
 	const stmt = `
 		SELECT shares, payment_address, payment_id
 		FROM shares
-		WHERE algo = $1 AND pool_type = 'SOLO' AND block_height = $2 AND found_block IS TRUE
+		WHERE algo = $1 AND network = $2 AND pool_type = 'SOLO' AND block_height = $3 AND found_block IS TRUE
 		ORDER BY share_timestamp DESC
 		LIMIT 1`
 	var s PayoutShare
-	err := r.pool.QueryRow(ctx, stmt, algo, height).Scan(&s.Shares, &s.PaymentAddress, &s.PaymentID)
+	err := r.pool.QueryRow(ctx, stmt, algo, network, height).Scan(&s.Shares, &s.PaymentAddress, &s.PaymentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return PayoutShare{}, false, nil
