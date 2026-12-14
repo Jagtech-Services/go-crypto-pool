@@ -159,14 +159,14 @@ func TestIntegrationRetentionRunOnceDropsPartitionWithNoUnresolvedBlocks(t *test
 		t.Fatalf("expected partition count to drop by exactly 1 (from %d), got %d", len(before), len(after))
 	}
 
-	oldShares, err := repo.SharesAtHeight(ctx, "SHA3X", "PROP", 10)
+	oldShares, err := repo.SharesAtHeight(ctx, "SHA3X", "TESTNET", "PROP", 10)
 	if err != nil {
 		t.Fatalf("SharesAtHeight (old, after drop): %v", err)
 	}
 	if len(oldShares) != 0 {
 		t.Errorf("expected the old share row to be gone after a real drop, found %d", len(oldShares))
 	}
-	newShares, err := repo.SharesAtHeight(ctx, "SHA3X", "PROP", 500010)
+	newShares, err := repo.SharesAtHeight(ctx, "SHA3X", "TESTNET", "PROP", 500010)
 	if err != nil {
 		t.Fatalf("SharesAtHeight (new, after drop): %v", err)
 	}
@@ -286,7 +286,7 @@ func TestIntegrationRetentionRunOnceSkipsPartitionWithUnresolvedBlock(t *testing
 
 	// The actual "no silent data loss" proof: the winning share row
 	// is still queryable through the real repository read path.
-	winnerShares, err := repo.SharesAtHeight(ctx, "SHA3X", "SOLO", 150)
+	winnerShares, err := repo.SharesAtHeight(ctx, "SHA3X", "TESTNET", "SOLO", 150)
 	if err != nil {
 		t.Fatalf("SharesAtHeight (winner, after RunOnce): %v", err)
 	}
@@ -299,7 +299,7 @@ func TestIntegrationRetentionRunOnceSkipsPartitionWithUnresolvedBlock(t *testing
 
 	// Also confirmed via the SOLO-specific real read path the payout
 	// calculator itself uses.
-	soloShare, found, err := repo.SoloShare(ctx, "SHA3X", 150)
+	soloShare, found, err := repo.SoloShare(ctx, "SHA3X", "TESTNET", 150)
 	if err != nil {
 		t.Fatalf("SoloShare: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestIntegrationRetentionNeedsRecentTipForThisChain(t *testing.T) {
 			if result.Errors != 0 || result.PartitionsDropped != tc.want {
 				t.Fatalf("apply: %+v", result)
 			}
-			shares, err := repo.SharesAtHeight(ctx, "XMR", "PROP", 25)
+			shares, err := repo.SharesAtHeight(ctx, "XMR", "TESTNET", "PROP", 25)
 			if err != nil || len(shares) != 1-tc.want {
 				t.Fatalf("old bucket: %d shares, err=%v", len(shares), err)
 			}
@@ -420,9 +420,11 @@ func TestIntegrationRetentionRefusesOtherNetworksShares(t *testing.T) {
 			t.Fatalf("preview=%t: names=%v, skipped=%v, err=%v", preview, names, skipped, err)
 		}
 	}
-	shares, err := repo.SharesAtHeight(ctx, "RXM", "PPLNS", 4)
-	if err != nil || len(shares) != 2 {
-		t.Fatalf("expected both shares retained, got %d, err=%v", len(shares), err)
+	for _, network := range []string{"MAINNET", "TESTNET"} {
+		shares, err := repo.SharesAtHeight(ctx, "RXM", network, "PPLNS", 4)
+		if err != nil || len(shares) != 1 {
+			t.Fatalf("expected %s share retained, got %d, err=%v", network, len(shares), err)
+		}
 	}
 }
 
@@ -470,7 +472,7 @@ func TestIntegrationRetentionPPLNSAcrossBuckets(t *testing.T) {
 			t.Fatalf("preview=%v, names=%v, skipped=%v, err=%v", preview, names, skipped, err)
 		}
 	}
-	if rows, err := repo.SharesAtHeight(ctx, "C29", "PPLNS", 99999); err != nil || len(rows) != 1 {
+	if rows, err := repo.SharesAtHeight(ctx, "C29", "TESTNET", "PPLNS", 99999); err != nil || len(rows) != 1 {
 		t.Fatalf("expected the preceding share to survive, rows=%v err=%v", rows, err)
 	}
 	if err := repo.SetBlockStatus(ctx, id, true, true); err != nil {

@@ -303,7 +303,7 @@ func (r *Repository) ApplyBlockPayout(ctx context.Context, run BlockPayoutRun) (
 		}, nil
 	}
 
-	ticker, err := blockPayoutCurrency(ctx, tx, run.BlockID)
+	ticker, err := blockPayoutCurrency(ctx, tx, run)
 	if err != nil {
 		return BlockPayoutOutcome{}, err
 	}
@@ -450,16 +450,20 @@ func claimBlockPayout(ctx context.Context, tx pgx.Tx, run BlockPayoutRun) (claim
 // blockPayoutCurrency reads the recorded block once inside the credit
 // transaction. Its algorithm and merge-mine leg determine the currency
 // of every credit in the run, including the amount reported to metrics.
-func blockPayoutCurrency(ctx context.Context, tx pgx.Tx, blockID int64) (string, error) {
+func blockPayoutCurrency(ctx context.Context, tx pgx.Tx, run BlockPayoutRun) (string, error) {
 	var algo string
 	var mergeMineChain *string
-	const stmt = `SELECT algo, merge_mine_chain FROM blocks WHERE id = $1`
-	if err := tx.QueryRow(ctx, stmt, blockID).Scan(&algo, &mergeMineChain); err != nil {
-		return "", fmt.Errorf("db: applying block payout for block %d: resolving currency from the real blocks row: %w", blockID, err)
+	// Bind the first claim to the same identity used to select shares.
+	// A syntactically valid network alone cannot establish ownership.
+	const stmt = `SELECT algo, merge_mine_chain FROM blocks
+        WHERE id = $1 AND algo = $2 AND network = $3 AND pool_type = $4 AND height = $5
+        FOR SHARE`
+	if err := tx.QueryRow(ctx, stmt, run.BlockID, run.Algo, run.Network, run.PoolType, run.Height).Scan(&algo, &mergeMineChain); err != nil {
+		return "", fmt.Errorf("db: applying block payout for block %d: checking block identity and currency: %w", run.BlockID, err)
 	}
 	ticker := currency.ForBlock(algo, mergeMineChain)
 	if ticker == "" {
-		return "", fmt.Errorf("db: applying block payout for block %d: unknown algorithm %q", blockID, algo)
+		return "", fmt.Errorf("db: applying block payout for block %d: unknown algorithm %q", run.BlockID, algo)
 	}
 	return ticker, nil
 }

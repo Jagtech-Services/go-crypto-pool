@@ -1509,11 +1509,12 @@ func (a legacyIdentifiersRepositoryAdapter) MinerIdentifiersSince(ctx context.Co
 // repositoryAdapter's role above for the ingestion side — see
 // unlocker.Repository's doc comment for why this indirection exists.
 type unlockerRepositoryAdapter struct {
-	repo *db.Repository
+	repo    *db.Repository
+	network string
 }
 
 func (a unlockerRepositoryAdapter) PendingBlocks(ctx context.Context, algo string) ([]unlocker.Block, error) {
-	rows, err := a.repo.PendingBlocks(ctx, algo)
+	rows, err := a.repo.PendingBlocks(ctx, algo, a.network)
 	if err != nil {
 		return nil, err
 	}
@@ -1545,11 +1546,12 @@ func (a unlockerRepositoryAdapter) SetBlockStatus(ctx context.Context, id int64,
 // payout.ShareRow/payout.BlockPayoutRun), mirroring
 // repositoryAdapter/unlockerRepositoryAdapter's role above.
 type payoutRepositoryAdapter struct {
-	repo *db.Repository
+	repo    *db.Repository
+	network string
 }
 
 func (a payoutRepositoryAdapter) SharesAtHeight(ctx context.Context, algo, poolType string, height int64) ([]payout.ShareRow, error) {
-	rows, err := a.repo.SharesAtHeight(ctx, algo, poolType, height)
+	rows, err := a.repo.SharesAtHeight(ctx, algo, a.network, poolType, height)
 	if err != nil {
 		return nil, err
 	}
@@ -1565,7 +1567,7 @@ func (a payoutRepositoryAdapter) SharesAtHeight(ctx context.Context, algo, poolT
 }
 
 func (a payoutRepositoryAdapter) SoloShare(ctx context.Context, algo string, height int64) (payout.ShareRow, bool, error) {
-	r, found, err := a.repo.SoloShare(ctx, algo, height)
+	r, found, err := a.repo.SoloShare(ctx, algo, a.network, height)
 	if err != nil {
 		return payout.ShareRow{}, false, err
 	}
@@ -1583,6 +1585,9 @@ func (a payoutRepositoryAdapter) SoloShare(ctx context.Context, algo string, hei
 // because a credit outside a claimed, all-or-nothing block run is the
 // money bug migrations/0013_block_payouts.up.sql exists to close.
 func (a payoutRepositoryAdapter) ApplyBlockPayout(ctx context.Context, run payout.BlockPayoutRun) (payout.BlockPayoutOutcome, error) {
+	if run.Network != a.network {
+		return payout.BlockPayoutOutcome{}, fmt.Errorf("backend: payout for block %d belongs to %q, outside configured share network %q", run.BlockID, run.Network, a.network)
+	}
 	credits := make([]db.BlockCredit, 0, len(run.Credits))
 	for _, c := range run.Credits {
 		credits = append(credits, db.BlockCredit{
@@ -1764,7 +1769,10 @@ type payoutTrigger struct {
 }
 
 func (t payoutTrigger) TriggerPayout(ctx context.Context, b unlocker.Block) error {
-	result, err := t.calc.RunForMaturedBlock(ctx, b.ID, b.Algo, t.network, b.PoolType, b.Height, b.Difficulty, b.Value)
+	if b.Network != t.network {
+		return fmt.Errorf("backend: block %d belongs to %q, refusing payout on %q", b.ID, b.Network, t.network)
+	}
+	result, err := t.calc.RunForMaturedBlock(ctx, b.ID, b.Algo, b.Network, b.PoolType, b.Height, b.Difficulty, b.Value)
 	if err != nil {
 		return err
 	}
@@ -1912,7 +1920,7 @@ func buildNetworkPollerConfig(cfg config, network poolpb.Network, m *metrics.Met
 //	                                Default 2 (a placeholder, operator-
 //	                                tunable value — see payout.Config's
 //	                                doc comment).
-func buildPayoutCalculator(cfg config, repo *db.Repository, m *metrics.Metrics) (calc *payout.Calculator, ok bool, err error) {
+func buildPayoutCalculator(cfg config, repo *db.Repository, network poolpb.Network, m *metrics.Metrics) (calc *payout.Calculator, ok bool, err error) {
 	extraFee, err := parseExtraCoinAddresses(cfg.payoutExtraFeeAddressesRaw, "-payout-extra-fee-addresses/GCPOOL_PAYOUT_EXTRA_FEE_ADDRESSES")
 	if err != nil {
 		return nil, false, err
@@ -1945,7 +1953,7 @@ func buildPayoutCalculator(cfg config, repo *db.Repository, m *metrics.Metrics) 
 		Metrics:                m,
 	}
 
-	return payout.New(payoutRepositoryAdapter{repo: repo}, pcfg), true, nil
+	return payout.New(payoutRepositoryAdapter{repo: repo, network: networkDBString(network)}, pcfg), true, nil
 }
 
 // parseExtraCoinAddresses parses raw ("TICKER=address,TICKER2=address2")
@@ -3188,7 +3196,7 @@ func run(cfg config) error {
 	}
 	unlockerCfg.Metrics = m
 
-	payoutCalc, payoutEnabled, err := buildPayoutCalculator(cfg, repo, m)
+	payoutCalc, payoutEnabled, err := buildPayoutCalculator(cfg, repo, network, m)
 	if err != nil {
 		return fmt.Errorf("configuring payout calculator: %w", err)
 	}
@@ -3205,7 +3213,7 @@ func run(cfg config) error {
 	}
 
 	if unlockerEnabled {
-		u := unlocker.New(unlockerRepositoryAdapter{repo: repo}, unlockerCfg)
+		u := unlocker.New(unlockerRepositoryAdapter{repo: repo, network: networkDBString(network)}, unlockerCfg)
 		log.Printf("backend: block unlocker enabled, polling every %s for algos %v", unlockerCfg.PollInterval, sortedKeys(unlockerCfg.Coins))
 		go u.RunLoop(ctx)
 	} else {
