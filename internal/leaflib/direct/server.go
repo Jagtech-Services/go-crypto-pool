@@ -130,10 +130,11 @@ type Server struct {
 	// stateless per-call interface, see internal/leaflib/transport),
 	// so instead the last known real outcome (success or failure) of
 	// forwardShare/forwardBlock is tracked directly here.
-	transportOKSoFar    atomic.Bool // starts true: "no known failure yet"
-	transportErrorTotal atomic.Uint64
-	lastTransportKind   atomic.Value // string
-	lastTransportAt     atomic.Value // time.Time
+	transportMu         sync.Mutex
+	transportFailed     bool // false until the first failure
+	transportErrorTotal uint64
+	lastTransportKind   string
+	lastTransportAt     time.Time
 
 	// randomxPool mirrors solo.Server's own identical field exactly —
 	// see solo/asyncvalidation.go's package doc comment for the full
@@ -695,7 +696,6 @@ func NewServer(cfg ServerConfig) *Server {
 		s.moneroHeaderResolver = NewMoneroBlockHeaderClient(cfg.MonerodURL)
 	}
 	s.mergeMineChains = cfg.MergeMineChains
-	s.transportOKSoFar.Store(true)
 	if cfg.JobManager != nil {
 		s.unsubscribe = cfg.JobManager.Subscribe(s.debouncedInvalidateAndRepushJobs)
 	}
@@ -1170,10 +1170,7 @@ func (s *Server) recordRelogin() {
 // health state statsui.go's Stats() surfaces (leaf-direct's analogue
 // of leaf-proxy's UpstreamHealth.Connected()).
 func (s *Server) recordTransportError(kind string) {
-	s.transportOKSoFar.Store(false)
-	s.transportErrorTotal.Add(1)
-	s.lastTransportKind.Store(kind)
-	s.lastTransportAt.Store(time.Now())
+	s.recordTransportResult(kind, true)
 	if s.metrics == nil {
 		return
 	}
@@ -1186,9 +1183,20 @@ func (s *Server) recordTransportError(kind string) {
 // counterpart Prometheus metric (a running success total is not
 // currently exported; only the stats page shows it).
 func (s *Server) recordTransportSuccess(kind string) {
-	s.transportOKSoFar.Store(true)
-	s.lastTransportKind.Store(kind)
-	s.lastTransportAt.Store(time.Now())
+	s.recordTransportResult(kind, false)
+}
+
+// Publish one completed forward. Independent stores let a stats reader
+// mix a successful share with the timestamp and status of a failed block.
+func (s *Server) recordTransportResult(kind string, failed bool) {
+	s.transportMu.Lock()
+	s.transportFailed = failed
+	if failed {
+		s.transportErrorTotal++
+	}
+	s.lastTransportKind = kind
+	s.lastTransportAt = time.Now()
+	s.transportMu.Unlock()
 }
 
 // resolveMoneroBlockHash resolves the REAL, canonical Monero block
