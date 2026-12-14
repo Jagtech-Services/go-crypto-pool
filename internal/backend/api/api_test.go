@@ -46,6 +46,7 @@ func validShare() *poolpb.Share {
 		Network:        poolpb.Network_NETWORK_TESTNET,
 		PoolType:       poolpb.PoolType_POOL_TYPE_PPLNS,
 		Shares:         100,
+		BlockDiff:      100,
 		PaymentAddress: "addr-1",
 		Identifier:     "worker-1",
 		BlockHeight:    12345,

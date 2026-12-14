@@ -411,7 +411,7 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.randomXServiceURL, "randomx-service-url", envOr("LEAF_DIRECT_RANDOMX_SERVICE_URL", "http://127.0.0.1:39093"), "RandomX-verification HTTP daemon address (only consulted when -algo=rxt). Env: LEAF_DIRECT_RANDOMX_SERVICE_URL")
 	flag.StringVar(&cfg.coinbaseExtraTag, "coinbase-extra-tag", envOr("LEAF_DIRECT_COINBASE_EXTRA_TAG", ""), "coinbase-extra ownership tag appended to every fetched Tari block template (identifies this leaf's found blocks on-chain). Left unset (the default), a per-algo default is computed instead: supportxtm-sha3x / supportxtm-c29 / supportxtm-rxt / supportxtm-rxm, based on -algo/-coin -- see resolveCoinbaseExtraTag. When set, this value is used verbatim, overriding the per-algo default. Truncated to jobs.MaxCoinbaseExtraTagLen bytes if longer. Env: LEAF_DIRECT_COINBASE_EXTRA_TAG")
 
-	flag.Uint64Var(&cfg.startingDifficulty, "starting-difficulty", envOrUint64("LEAF_DIRECT_STARTING_DIFFICULTY", 10000), "starting share difficulty for a newly-connected session. Env: LEAF_DIRECT_STARTING_DIFFICULTY")
+	flag.Uint64Var(&cfg.startingDifficulty, "starting-difficulty", envOrUint64("LEAF_DIRECT_STARTING_DIFFICULTY", 10000), "starting share difficulty for a new session. Must be positive when -ports is unset. Env: LEAF_DIRECT_STARTING_DIFFICULTY")
 	flag.StringVar(&cfg.portsRaw, "ports", envOr("LEAF_DIRECT_PORTS", ""), "comma-separated list of address:difficulty[:desc][:tls] port tiers, e.g. '0.0.0.0:4444:1000:sha3x-plain,0.0.0.0:4443:1000:sha3x-tls:tls' (first entry plain, second entry same difficulty on a different port with TLS enabled). The optional trailing ':tls' marker (case-insensitive) enables the shared self-signed TLS listener for that ONE port tier only -- see -tls-cert-file/-tls-key-file/-tls-cert-persist-path. When unset, -listen-address/-starting-difficulty are used as a single implicit tier (plain, no TLS). Fully backward-compatible: any entry without a trailing ':tls' field parses exactly as before. Env: LEAF_DIRECT_PORTS")
 	flag.Uint64Var(&cfg.minDifficulty, "min-difficulty", envOrUint64("LEAF_DIRECT_MIN_DIFFICULTY", 100), "absolute floor vardiff will never retarget below. Env: LEAF_DIRECT_MIN_DIFFICULTY")
 	flag.Uint64Var(&cfg.maxDifficulty, "max-difficulty", envOrUint64("LEAF_DIRECT_MAX_DIFFICULTY", 1_000_000_000), "absolute ceiling vardiff will never retarget above. Env: LEAF_DIRECT_MAX_DIFFICULTY")
@@ -726,6 +726,10 @@ func applyConfigFile(cfg *config) error {
 
 func resolvePorts(cfg config) ([]stratum.PortConfig, error) {
 	if strings.TrimSpace(cfg.portsRaw) == "" {
+		// The initial job uses this value before the first vardiff retarget.
+		if cfg.startingDifficulty == 0 {
+			return nil, errors.New("LEAF_DIRECT_STARTING_DIFFICULTY (or -starting-difficulty) must be > 0")
+		}
 		return []stratum.PortConfig{{Address: cfg.listenAddress, Difficulty: cfg.startingDifficulty, PortDesc: "default"}}, nil
 	}
 	entries := strings.Split(cfg.portsRaw, ",")
