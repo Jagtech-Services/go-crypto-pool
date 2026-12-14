@@ -174,10 +174,13 @@ func TestDirectSubmitValidationSeconds_NotObservedForTrustedMinerSkip(t *testing
 	if sess.trust == nil {
 		t.Fatal("session.trust is nil despite EnableTrust having been called before this session was created")
 	}
-	forceDirectTrustReady(sess.trust)
-
+	// The validator rejects every call, so only a trust skip can succeed.
+	// Start with one untrusted control submit to exercise a real validation
+	// on every run, then allow up to 20 probabilistic trust attempts.
+	h.fakeValidator.setValid(false)
+	var validations int
 	var accepted bool
-	for attempt := 0; attempt < 20; attempt++ {
+	for attempt := 0; attempt <= 20; attempt++ {
 		h.send(solo.Request{ID: 70, Method: "submit", Params: mustDirectJSON(t, solo.SubmitRequest{
 			ID:     sessionID,
 			JobID:  jobID,
@@ -187,7 +190,15 @@ func TestDirectSubmitValidationSeconds_NotObservedForTrustedMinerSkip(t *testing
 		resp := h.recvShareResponse()
 		accepted = resp.Result != nil
 		if accepted {
+			if attempt == 0 {
+				t.Fatal("untrusted control submit unexpectedly accepted")
+			}
 			break
+		}
+		// Validate is timed before the rejection response is written.
+		validations++
+		if got := histogramSampleCount(t, h.metrics.SubmitValidationSeconds, "rxt"); got != validations {
+			t.Fatalf("after %d rejected validations, got %d validation samples, want %d", validations, got, validations)
 		}
 		forceDirectTrustReady(sess.trust)
 	}
@@ -195,16 +206,12 @@ func TestDirectSubmitValidationSeconds_NotObservedForTrustedMinerSkip(t *testing
 		t.Fatalf("expected at least one trusted-share skip to succeed within 20 attempts")
 	}
 
-	// Wait for handleSubmit's own deferred SubmitProcessingSeconds
-	// observation to land (see waitForHistogramSampleCountAtLeast's
-	// doc comment) -- by the time this fires, this genuinely-skipped
-	// finishSubmit run has already returned (same closure, same
-	// defer ordering), so SubmitValidationSeconds is guaranteed to
-	// have already NOT been touched.
+	// Wait for the accepted submit's deferred processing observation.
+	// The skip must leave the cumulative validation count unchanged.
 	if got := waitForHistogramSampleCountAtLeast(t, h.metrics.SubmitProcessingSeconds, 1, directmetrics.ResultAccepted); got == 0 {
 		t.Fatalf("leaf_direct_submit_processing_seconds{result=%q} sample count = 0, want > 0 (the trusted-skip accept path must still be timed)", directmetrics.ResultAccepted)
 	}
-	if got := histogramSampleCount(t, h.metrics.SubmitValidationSeconds, "rxt"); got != 0 {
-		t.Errorf(`leaf_direct_submit_validation_seconds{algo="rxt"} sample count = %d, want exactly 0 (the trusted-miner skip branch never calls v.Validate at all)`, got)
+	if got := histogramSampleCount(t, h.metrics.SubmitValidationSeconds, "rxt"); got != validations {
+		t.Errorf(`leaf_direct_submit_validation_seconds{algo="rxt"} sample count after trust skip = %d, want unchanged at %d`, got, validations)
 	}
 }
