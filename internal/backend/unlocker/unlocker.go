@@ -33,11 +33,14 @@ import (
 // doc comment): cmd/backend is the only place this package and
 // internal/backend/db need to meet.
 type Block struct {
-	ID      int64
-	Algo    string
-	Network string
-	Hash    string
-	Height  int64
+	PoolID int32
+	// PayoutFinal indicates a terminal ledger entry for this exact block.
+	PayoutFinal bool
+	ID          int64
+	Algo        string
+	Network     string
+	Hash        string
+	Height      int64
 
 	// MergeMineChain mirrors db.PendingBlock.MergeMineChain /
 	// internal/proto.Block.merge_mine_chain (see those fields' doc
@@ -131,8 +134,17 @@ type CoinConfig struct {
 	MaturityDepth int64
 }
 
+// CoinbaseVerifier only observes wallet receipts. It has no transfer method.
+type CoinbaseVerifier interface {
+	ConfirmCoinbase(ctx context.Context, height, reward int64, canonicalOutputs [][]byte) (bool, error)
+}
+
 // Config configures an Unlocker.
 type Config struct {
+	// An unset verifier holds canonical auxiliary finds pending even if
+	// native blocks are configured to unlock without calculating payouts.
+	AuxiliaryReceipt CoinbaseVerifier
+
 	// Coins maps an algo string (db.ValidAlgos' values: "RXT", "C29",
 	// "SHA3X", "RXM") to that algo's CoinConfig. Algos with no entry
 	// here are never polled — e.g. a deployment with only a Monero RPC
@@ -150,18 +162,9 @@ type Config struct {
 	// dispatch order.
 	Coins map[string]CoinConfig
 
-	// MergeMineChainVerifiers maps a merge_mine_chain name (e.g.
-	// "TARI") to the CoinConfig used to verify/mature THAT chain's
-	// own leg of a merge-mined find, independent of whichever algo's
-	// Coins entry the primary leg uses. Today's only real production
-	// entry is "TARI" -> the SAME chain.TariVerifier already
-	// configured for ALGO_RXT/C29/SHA3X (see cmd/backend's
-	// buildUnlockerConfig) -- a Tari block is a Tari block regardless
-	// of which algo's leaf originally submitted it. A block row whose
-	// MergeMineChain names a chain with NO entry here is left pending
-	// (logged, not an error) rather than silently dropped or
-	// misrouted to the wrong verifier -- mirrors Coins' own "no entry
-	// = never polled" convention above.
+	// MergeMineChainVerifiers selects the paying chain for a marked
+	// RXM row. Its verifier resolves height by hash. A primary RXM entry
+	// with a nil verifier polls these rows without enabling Monero.
 	MergeMineChainVerifiers map[string]CoinConfig
 
 	// PollInterval is how often RunLoop re-checks every configured
@@ -308,20 +311,12 @@ func (u *Unlocker) RunOnce(ctx context.Context) PassResult {
 			// gauge value) for it.
 			seenNetwork(b.Network)
 
-			// resolveCoinConfig re-routes a merge-mined-chain leg
-			// (b.MergeMineChain non-nil, e.g. "TARI") to its OWN
-			// verifier/maturity depth instead of this algo's own
-			// coinCfg -- see that method's doc comment. A row whose
-			// chain has no configured verifier is left pending
-			// (logged), never treated as an error or misrouted to
-			// the primary chain's verifier.
-			effectiveCfg, hasVerifier := coinCfg, true
-			if b.MergeMineChain != nil {
-				effectiveCfg, hasVerifier = u.resolveCoinConfig(b)
-			}
+			effectiveCfg, hasVerifier := u.resolveCoinConfig(b)
 			if !hasVerifier {
 				total.Pending++
-				u.logf("unlocker: %s: block id=%d height=%d hash=%s: no verifier configured for merge-mine chain %q, leaving pending", algo, b.ID, b.Height, b.Hash, *b.MergeMineChain)
+				if b.MergeMineChain != nil {
+					u.logf("unlocker: %s: block id=%d height=%d hash=%s: no verifier configured for merge-mine chain %q, leaving pending", algo, b.ID, b.Height, b.Hash, *b.MergeMineChain)
+				}
 				trackPending(seenNetwork(b.Network), b)
 				continue
 			}
@@ -340,6 +335,7 @@ func (u *Unlocker) RunOnce(ctx context.Context) PassResult {
 				u.observeOutcome(algo, metrics.UnlockerOutcomeMatured)
 			case outcome == outcomePayoutRetry:
 				total.PayoutRetries++
+				trackPending(seenNetwork(b.Network), b)
 				u.observeOutcome(algo, metrics.UnlockerOutcomePayoutFailed)
 			case outcome == outcomeOrphaned:
 				total.Orphaned++
@@ -413,9 +409,11 @@ func (u *Unlocker) observePending(algo, network string, s pendingStats) {
 		return
 	}
 	u.cfg.Metrics.UnlockerPendingBlocks.WithLabelValues(algo, network).Set(float64(s.count))
+	var age float64
 	if !s.oldest.IsZero() {
-		u.cfg.Metrics.UnlockerPendingBlockOldestAgeSeconds.WithLabelValues(algo, network).Set(time.Since(s.oldest).Seconds())
+		age = max(0, time.Since(s.oldest).Seconds())
 	}
+	u.cfg.Metrics.UnlockerPendingBlockOldestAgeSeconds.WithLabelValues(algo, network).Set(age)
 }
 
 // RunLoop calls RunOnce every cfg.PollInterval until ctx is canceled.
@@ -457,24 +455,19 @@ const (
 	outcomeStuckDisabled
 )
 
-// resolveCoinConfig picks the right CoinConfig for block b:
-// b.MergeMineChain non-nil (a secondary merge-mined-chain leg, e.g.
-// "TARI") routes to Config.MergeMineChainVerifiers[*b.MergeMineChain];
-// b.MergeMineChain nil (the primary leg -- Monero, for ALGO_RXM, or
-// simply "this algo's only chain" for every non-merge-mined algo)
-// routes to Config.Coins[b.Algo] exactly as before this field existed.
-// ok is false when the resolved map has no entry for the relevant key
-// -- callers must treat that as "leave this block pending", NOT as an
-// error (mirrors Config.Coins' own established "no entry configured
-// = never polled" convention; a genuinely misconfigured/not-yet-
-// configured merge-mined chain is a deployment gap to fix, not a bug
-// to crash on).
+// Only the explicitly supported leg can use a hash-derived height.
 func (u *Unlocker) resolveCoinConfig(b Block) (CoinConfig, bool) {
 	if b.MergeMineChain != nil {
+		if b.Algo != "RXM" || *b.MergeMineChain != "TARI" {
+			return CoinConfig{}, false
+		}
 		cfg, ok := u.cfg.MergeMineChainVerifiers[*b.MergeMineChain]
-		return cfg, ok
+		return cfg, ok && cfg.Verifier != nil
 	}
 	cfg, ok := u.cfg.Coins[b.Algo]
+	if b.Algo == "RXM" && cfg.Verifier == nil && u.cfg.MergeMineChainVerifiers["TARI"].Verifier != nil {
+		return CoinConfig{}, false
+	}
 	return cfg, ok
 }
 
@@ -548,6 +541,11 @@ func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) 
 		return outcomePending, nil
 	}
 	if !result.Found {
+		// The RXM share height says nothing about Tari's tip or how
+		// long a missing auxiliary header has been absent on Tari.
+		if b.MergeMineChain != nil {
+			return outcomePending, nil
+		}
 		if u.cfg.StuckTimeout <= 0 || b.InsertedAt.IsZero() || time.Since(b.InsertedAt) < u.cfg.StuckTimeout {
 			return outcomePending, nil
 		}
@@ -566,7 +564,29 @@ func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) 
 		return outcomePending, nil
 	}
 
-	if u.cfg.PayoutTrigger != nil {
+	if b.MergeMineChain != nil && !b.PayoutFinal {
+		if u.cfg.PayoutTrigger == nil || u.cfg.AuxiliaryReceipt == nil {
+			return outcomePending, nil
+		}
+		if result.ChainHeight <= 0 || result.Reward <= 0 || len(result.CanonicalOutputs) == 0 {
+			return outcomePending, fmt.Errorf("missing canonical Tari height, reward or outputs")
+		}
+		if b.PoolType != "SOLO" && result.TargetDifficulty <= 0 {
+			return outcomePending, fmt.Errorf("missing adjusted RandomXM target at Tari height %d", result.ChainHeight)
+		}
+		confirmed, err := u.cfg.AuxiliaryReceipt.ConfirmCoinbase(ctx, result.ChainHeight, result.Reward, result.CanonicalOutputs)
+		if err != nil {
+			return outcomePending, fmt.Errorf("checking coinbase at Tari height %d: %w", result.ChainHeight, err)
+		}
+		if !confirmed {
+			return outcomePending, nil
+		}
+		// Only the target changes. Retain the RXM height for share lookup,
+		// retention and the durable payout identity.
+		b.Difficulty = result.TargetDifficulty
+	}
+
+	if u.cfg.PayoutTrigger != nil && !b.PayoutFinal {
 		// Use the REAL, CURRENT reward the chain just reported in
 		// this same Verify call (result.Reward), not whatever value
 		// (if any) blocks.value held at submission time — block

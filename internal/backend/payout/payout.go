@@ -1,5 +1,5 @@
 // Package payout implements the go-crypto-pool backend's PPS/PPLNS/Solo
-// payout calculations. This is a faithful, line-for-line port of
+// payout calculations. Primary calculations follow
 // nodejs-pool-sxmr's lib/blockManager.js — specifically
 // calculatePPSPayments, calculatePPLNSPayments and
 // calculateSoloPayments (and the paymentData/handleIdentifier shape all
@@ -10,6 +10,9 @@
 // the operator-tunable knobs, and pure calculation functions that take
 // their inputs as parameters rather than reaching into globals the way
 // the legacy JS did via `global.config`/`global.coinFuncs`).
+//
+// Merge-mined RXM/Tari uses the same share repository and ledger, with
+// hash-bound attribution and exact arithmetic in auxiliary.go.
 //
 // What changed vs. the legacy algorithm, and why:
 //
@@ -70,6 +73,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/metrics"
@@ -81,6 +85,9 @@ import (
 // identity already carried on the row (see this package's doc comment
 // on why no separate identifier-table join is needed here).
 type ShareRow struct {
+	PoolID         int32
+	TariBlockHash  string
+	FoundBlock     bool
 	Shares         int64
 	PaymentAddress string
 	PaymentID      *string
@@ -93,8 +100,12 @@ type Repository interface {
 	// SharesAtHeight returns every shares row for (algo, poolType,
 	// height), in the same descending-time order the legacy `SELECT *
 	// FROM shares WHERE block_height = ? order by time desc` query
-	// used (order does not affect the sum, but is kept for parity).
+	// used. Order by insertion ID descending for equal timestamps.
+	// Auxiliary PPLNS starts at the individual finding share.
 	SharesAtHeight(ctx context.Context, algo, poolType string, height int64) ([]ShareRow, error)
+
+	// PreviousPPLNSHeight returns the next lower nonempty height or zero.
+	PreviousPPLNSHeight(ctx context.Context, algo string, before int64) (int64, error)
 
 	// SoloShare returns the single found_block=TRUE SOLO row for
 	// (algo, height) — the legacy `SELECT * FROM shares WHERE
@@ -141,25 +152,34 @@ type BlockCredit struct {
 // across networks/forks, and "which row did we pay out" must never be
 // a guess.
 type MaturedBlock struct {
-	ID       int64
-	Algo     string
-	Network  string
-	PoolType string
-	Height   int64
-	Reward   int64
+	PoolID int32
+	Hash   string
+	// Height identifies the work that earned this reward. Difficulty is
+	// the paying chain's target and can differ from the original RXM job.
+	MergeMineChain *string
+	Difficulty     int64
+	ID             int64
+	Algo           string
+	Network        string
+	PoolType       string
+	Height         int64
+	Reward         int64
 }
 
 // BlockPayoutRun is one complete payout run as
 // Repository.ApplyBlockPayout should record and apply it. Mirrors
 // db.BlockPayoutRun field-for-field.
 type BlockPayoutRun struct {
-	BlockID  int64
-	Algo     string
-	Network  string
-	PoolType string
-	Height   int64
-	Reward   int64
-	Credits  []BlockCredit
+	PoolID         int32
+	Hash           string
+	MergeMineChain *string
+	BlockID        int64
+	Algo           string
+	Network        string
+	PoolType       string
+	Height         int64
+	Reward         int64
+	Credits        []BlockCredit
 }
 
 // BlockPayoutOutcome summarizes one Repository.ApplyBlockPayout call.
@@ -269,7 +289,7 @@ func paymentKey(address string, paymentID *string) string {
 	return address
 }
 
-// addressesForAlgo maps an algo literal to the correct coin family's
+// addressesForAlgo selects the primary chain's
 // fee/donation addresses. RXT/C29/SHA3X (see
 // internal/backend/db.ValidAlgos) are Tari-family and resolve to
 // cfg.Tari*Address; RXM is Monero and resolves to cfg.Monero*Address.
@@ -295,6 +315,33 @@ func addressesForAlgo(cfg Config, algo string) (feeAddr, donationAddr string, er
 		}
 		return "", "", fmt.Errorf("payout: addressesForAlgo: unrecognized algo %q -- refusing to guess a coin family (no Tari/Monero mapping and no Config.ExtraFeeAddresses/ExtraDonationAddresses entry)", algo)
 	}
+}
+
+// PrimaryEnabled keeps the automatic payout opt-in local to the primary
+// currency. An RXM Tari find follows the separate receipt and fee checks.
+func (c *Calculator) PrimaryEnabled(algo string) bool {
+	fee, _, err := addressesForAlgo(c.cfg, algo)
+	return err == nil && strings.TrimSpace(fee) != ""
+}
+
+// Validate rejects settings that would produce non-finite or negative
+// credits. The command validates at startup, before polling any blocks.
+func (cfg Config) Validate() error {
+	for _, item := range []struct {
+		name    string
+		percent float64
+	}{
+		{"PPS fee", cfg.PPSFeePercent}, {"PPLNS fee", cfg.PPLNSFeePercent},
+		{"SOLO fee", cfg.SoloFeePercent}, {"donation", cfg.DonationPercent},
+	} {
+		if !(item.percent >= 0 && item.percent <= 100) {
+			return fmt.Errorf("payout: %s percentage must be between 0 and 100", item.name)
+		}
+	}
+	if !(cfg.PPLNSShareMulti > 0) || math.IsInf(cfg.PPLNSShareMulti, 0) {
+		return fmt.Errorf("payout: PPLNS share multiplier must be finite and positive")
+	}
+	return nil
 }
 
 // seedPaymentData builds the fee/donation seed entries every legacy
@@ -433,11 +480,7 @@ func (c *Calculator) CalculatePPLNS(ctx context.Context, algo string, startHeigh
 	blockDiff := float64(blockDifficulty)
 	totalPaid := 0.0
 
-	for h := startHeight; h >= 1; h-- {
-		rows, err := c.repo.SharesAtHeight(ctx, algo, "PPLNS", h)
-		if err != nil {
-			return nil, fmt.Errorf("payout: CalculatePPLNS: height %d: %w", h, err)
-		}
+	err = c.walkPPLNS(ctx, algo, startHeight, func(_ int64, rows []ShareRow) (bool, error) {
 		for _, row := range rows {
 			key := paymentKey(row.PaymentAddress, row.PaymentID)
 			if _, ok := data[key]; !ok {
@@ -455,17 +498,44 @@ func (c *Calculator) CalculatePPLNS(ctx context.Context, algo string, startHeigh
 			// Legacy calculatePPLNSPayments DOES floor its donation
 			// split (unlike PPS/Solo above/below) — reproduced exactly.
 			if err := applyDonations(c.cfg, algo, data, feesToPay, true, false); err != nil {
-				return nil, fmt.Errorf("payout: CalculatePPLNS: %w", err)
+				return false, fmt.Errorf("payout: CalculatePPLNS: %w", err)
 			}
 		}
-		if totalPaid >= rewardTotal {
-			break
-		}
-		// Loop condition mirrors legacy's post-decrement test exactly:
-		// height 0 is never queried (the `for` header's h >= 1 already
-		// encodes this, this branch just documents the parity).
+		return totalPaid >= rewardTotal, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return data, nil
+}
+
+// Walk the same descending share heights for both settlement currencies.
+// Only query for the next populated height after encountering a gap. This
+// keeps dense windows cheap and avoids a query per empty block back to genesis.
+func (c *Calculator) walkPPLNS(ctx context.Context, algo string, startHeight int64, visit func(int64, []ShareRow) (bool, error)) error {
+	for h := startHeight; h >= 1; {
+		rows, err := c.repo.SharesAtHeight(ctx, algo, "PPLNS", h)
+		if err != nil {
+			return fmt.Errorf("payout: reading PPLNS shares at %d: %w", h, err)
+		}
+		done, err := visit(h, rows)
+		if err != nil || done {
+			return err
+		}
+		if len(rows) > 0 {
+			h--
+			continue
+		}
+		previous, err := c.repo.PreviousPPLNSHeight(ctx, algo, h)
+		if err != nil {
+			return fmt.Errorf("payout: finding previous PPLNS work below %d: %w", h, err)
+		}
+		if previous < 0 || previous >= h {
+			return fmt.Errorf("payout: invalid PPLNS height %d below %d", previous, h)
+		}
+		h = previous
+	}
+	return nil
 }
 
 // CalculateSolo ports calculateSoloPayments exactly: the single miner
@@ -588,6 +658,9 @@ type ApplyResult struct {
 // locks in the same order, which is what keeps them from deadlocking
 // each other.
 func (c *Calculator) Apply(ctx context.Context, b MaturedBlock, data map[string]*Payment) (ApplyResult, error) {
+	if b.MergeMineChain != nil {
+		return ApplyResult{}, fmt.Errorf("payout: merge-mined rewards require verified auxiliary attribution")
+	}
 	credits := make([]BlockCredit, 0, len(data))
 	for _, p := range data {
 		credits = append(credits, BlockCredit{
@@ -597,6 +670,12 @@ func (c *Calculator) Apply(ctx context.Context, b MaturedBlock, data map[string]
 			Amount:         int64(math.Round(p.Amount)),
 		})
 	}
+	return c.applyCredits(ctx, b, credits)
+}
+
+// applyCredits is the shared durable write path. Auxiliary credits are
+// calculated in atomic units and never pass through floating-point Payment.
+func (c *Calculator) applyCredits(ctx context.Context, b MaturedBlock, credits []BlockCredit) (ApplyResult, error) {
 	sort.Slice(credits, func(i, j int) bool {
 		if credits[i].PaymentAddress != credits[j].PaymentAddress {
 			return credits[i].PaymentAddress < credits[j].PaymentAddress
@@ -605,13 +684,15 @@ func (c *Calculator) Apply(ctx context.Context, b MaturedBlock, data map[string]
 	})
 
 	outcome, err := c.repo.ApplyBlockPayout(ctx, BlockPayoutRun{
-		BlockID:  b.ID,
-		Algo:     b.Algo,
-		Network:  b.Network,
-		PoolType: b.PoolType,
-		Height:   b.Height,
-		Reward:   b.Reward,
-		Credits:  credits,
+		PoolID: b.PoolID, Hash: b.Hash,
+		BlockID:        b.ID,
+		MergeMineChain: b.MergeMineChain,
+		Algo:           b.Algo,
+		Network:        b.Network,
+		PoolType:       b.PoolType,
+		Height:         b.Height,
+		Reward:         b.Reward,
+		Credits:        credits,
 	})
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("payout: Apply: block %d (%s/%s height %d): %w", b.ID, b.Algo, b.Network, b.Height, err)
@@ -659,11 +740,9 @@ func derefPaymentID(s *string) string {
 // plain error here, counted same as any other failed cycle, rather
 // than panicking on an unrecognized case.
 //
-// blockReward nil (blocks.value is a nullable column — see
-// migrations) means this block's real reward hasn't been recorded
-// yet; RunForMaturedBlock refuses to guess and returns an error
-// rather than silently paying out zero.
-func (c *Calculator) RunForMaturedBlock(ctx context.Context, blockID int64, algo, network, poolType string, height, blockDifficulty int64, blockReward *int64) (result ApplyResult, err error) {
+// Only a verified, positive chain reward may enter the ledger.
+func (c *Calculator) RunForMaturedBlock(ctx context.Context, b MaturedBlock) (result ApplyResult, err error) {
+	algo, network, poolType := b.Algo, b.Network, b.PoolType
 	start := time.Now()
 	defer func() {
 		if c.cfg.Metrics == nil {
@@ -687,33 +766,31 @@ func (c *Calculator) RunForMaturedBlock(ctx context.Context, blockID int64, algo
 		}
 	}()
 
-	if blockReward == nil {
-		return ApplyResult{}, fmt.Errorf("payout: RunForMaturedBlock: block reward (blocks.value) is not set for %s height %d", algo, height)
+	if b.Reward <= 0 || b.Height <= 0 {
+		return ApplyResult{}, fmt.Errorf("payout: invalid reward or share height for block %d", b.ID)
 	}
-	reward := *blockReward
+
+	if b.MergeMineChain != nil {
+		credits, err := c.auxiliaryCredits(ctx, b)
+		if err != nil {
+			return ApplyResult{}, err
+		}
+		return c.applyCredits(ctx, b, credits)
+	}
 
 	var data map[string]*Payment
 	switch poolType {
 	case "PPS":
-		data, err = c.CalculatePPS(ctx, algo, height, blockDifficulty, reward)
+		data, err = c.CalculatePPS(ctx, b.Algo, b.Height, b.Difficulty, b.Reward)
 	case "PPLNS":
-		data, err = c.CalculatePPLNS(ctx, algo, height, blockDifficulty, reward)
+		data, err = c.CalculatePPLNS(ctx, b.Algo, b.Height, b.Difficulty, b.Reward)
 	case "SOLO":
-		data, err = c.CalculateSolo(ctx, algo, height, reward)
+		data, err = c.CalculateSolo(ctx, b.Algo, b.Height, b.Reward)
 	default:
 		err = fmt.Errorf("payout: RunForMaturedBlock: unsupported pool_type %q", poolType)
 	}
 	if err != nil {
 		return ApplyResult{}, err
 	}
-
-	result, err = c.Apply(ctx, MaturedBlock{
-		ID:       blockID,
-		Algo:     algo,
-		Network:  network,
-		PoolType: poolType,
-		Height:   height,
-		Reward:   reward,
-	}, data)
-	return result, err
+	return c.Apply(ctx, b, data)
 }

@@ -1529,6 +1529,7 @@ func (a unlockerRepositoryAdapter) PendingBlocks(ctx context.Context, algo strin
 	out := make([]unlocker.Block, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, unlocker.Block{
+			PoolID:         r.PoolID,
 			ID:             r.ID,
 			Algo:           r.Algo,
 			Network:        r.Network,
@@ -1539,13 +1540,17 @@ func (a unlockerRepositoryAdapter) PendingBlocks(ctx context.Context, algo strin
 			Value:          r.Value,
 			InsertedAt:     r.InsertedAt,
 			MergeMineChain: r.MergeMineChain,
+			PayoutFinal:    r.PayoutFinal,
 		})
 	}
 	return out, nil
 }
 
 func (a unlockerRepositoryAdapter) SetBlockStatus(ctx context.Context, id int64, valid, unlocked bool) error {
-	return a.repo.SetBlockStatus(ctx, id, valid, unlocked)
+	if !unlocked {
+		return fmt.Errorf("backend: unlocker cannot relock block %d", id)
+	}
+	return a.repo.ResolvePendingBlock(ctx, id, valid)
 }
 
 // payoutRepositoryAdapter adapts *db.Repository (whose SharesAtHeight/
@@ -1566,12 +1571,18 @@ func (a payoutRepositoryAdapter) SharesAtHeight(ctx context.Context, algo, poolT
 	out := make([]payout.ShareRow, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, payout.ShareRow{
+			PoolID: r.PoolID, TariBlockHash: r.TariBlockHash,
+			FoundBlock:     r.FoundBlock,
 			Shares:         r.Shares,
 			PaymentAddress: r.PaymentAddress,
 			PaymentID:      r.PaymentID,
 		})
 	}
 	return out, nil
+}
+
+func (a payoutRepositoryAdapter) PreviousPPLNSHeight(ctx context.Context, algo string, before int64) (int64, error) {
+	return a.repo.PreviousPPLNSHeight(ctx, algo, a.network, before)
 }
 
 func (a payoutRepositoryAdapter) SoloShare(ctx context.Context, algo string, height int64) (payout.ShareRow, bool, error) {
@@ -1606,13 +1617,15 @@ func (a payoutRepositoryAdapter) ApplyBlockPayout(ctx context.Context, run payou
 		})
 	}
 	out, err := a.repo.ApplyBlockPayout(ctx, db.BlockPayoutRun{
-		BlockID:  run.BlockID,
-		Algo:     run.Algo,
-		Network:  run.Network,
-		PoolType: run.PoolType,
-		Height:   run.Height,
-		Reward:   run.Reward,
-		Credits:  credits,
+		PoolID: run.PoolID, Hash: run.Hash,
+		BlockID:        run.BlockID,
+		MergeMineChain: run.MergeMineChain,
+		Algo:           run.Algo,
+		Network:        run.Network,
+		PoolType:       run.PoolType,
+		Height:         run.Height,
+		Reward:         run.Reward,
+		Credits:        credits,
 	})
 	if err != nil {
 		return payout.BlockPayoutOutcome{}, err
@@ -1780,7 +1793,19 @@ func (t payoutTrigger) TriggerPayout(ctx context.Context, b unlocker.Block) erro
 	if b.Network != t.network {
 		return fmt.Errorf("backend: block %d belongs to %q, refusing payout on %q", b.ID, b.Network, t.network)
 	}
-	result, err := t.calc.RunForMaturedBlock(ctx, b.ID, b.Algo, b.Network, b.PoolType, b.Height, b.Difficulty, b.Value)
+	if b.Value == nil {
+		return fmt.Errorf("backend: block %d has no verified reward", b.ID)
+	}
+	// With this primary family disabled, preserve ordinary maturity without
+	// writing any credits. Another family's address cannot enable it.
+	if b.MergeMineChain == nil && !t.calc.PrimaryEnabled(b.Algo) {
+		return nil
+	}
+	result, err := t.calc.RunForMaturedBlock(ctx, payout.MaturedBlock{
+		PoolID: b.PoolID, Hash: b.Hash,
+		ID: b.ID, Algo: b.Algo, Network: b.Network, PoolType: b.PoolType,
+		Height: b.Height, Difficulty: b.Difficulty, Reward: *b.Value, MergeMineChain: b.MergeMineChain,
+	})
 	if err != nil {
 		return err
 	}

@@ -300,6 +300,22 @@ func TestRunOnce_PayoutRunsBeforeTheStatusWrite(t *testing.T) {
 	}
 }
 
+func TestRunOnceCommittedPrimaryOnlyRetriesStatus(t *testing.T) {
+	repo := &fakeRepo{pending: map[string][]Block{
+		"RXM": {{ID: 10, Algo: "RXM", Hash: "primary", Height: 100, PoolType: "PPS", PayoutFinal: true}},
+	}}
+	verifier := &fakeVerifier{results: map[string]chain.VerifyResult{
+		"primary": {Found: true, Confirmations: 60, Reward: 1},
+	}}
+	trigger := &fakePayoutTrigger{}
+	u := New(repo, Config{Coins: map[string]CoinConfig{
+		"RXM": {Verifier: verifier, MaturityDepth: 60},
+	}, PayoutTrigger: trigger})
+	if result := u.RunOnce(t.Context()); result.Matured != 1 || len(trigger.calls) != 0 {
+		t.Fatalf("expected only a status write: result=%+v, payout calls=%d", result, len(trigger.calls))
+	}
+}
+
 // TestRunOnce_OrphanedBlockNeverTriggersAPayout confirms the reorder
 // did not accidentally start paying out reorged blocks: an orphan is
 // still marked invalid+unlocked with no payout attempted at all.
