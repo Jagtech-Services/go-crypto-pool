@@ -14,38 +14,34 @@ import (
 // connection has been closed (by either side, or by idle timeout).
 var ErrConnectionClosed = errors.New("leaflib: connection closed")
 
-// writeRequest is a single write job handed to a connection's dedicated
-// writer goroutine. done receives the outcome so Write() can block for it
-// (preserving a synchronous Write API for callers) while still ensuring
-// all bytes going to the wire pass through exactly one goroutine.
+// ErrPushQueueOverflow reports the push that triggered a disconnect.
+var ErrPushQueueOverflow = errors.New("leaflib: outbound push queue overflow (peer not draining)")
+
+// ErrWriteTimeout means the caller ran out of time waiting for queue space
+// or for the writer's result. In the former case nothing was enqueued.
+// In the latter case the write may still complete, so retrying can duplicate it.
+var ErrWriteTimeout = errors.New("leaflib: write not completed within bound")
+
+// The Stratum read loop maps these close reasons to connection metrics.
+const (
+	// CloseReasonIdleTimeout is set when readIdleWatchdog reaped a
+	// connection that produced no successful Read() for idleTimeout.
+	CloseReasonIdleTimeout = "idle timeout"
+
+	// CloseReasonPushQueueOverflow is set when TryWrite found this
+	// connection's bounded outbound queue full and disconnected the
+	// peer.
+	CloseReasonPushQueueOverflow = "push queue overflow"
+)
+
+const outboundQueueDepth = 64
+
 type writeRequest struct {
 	payload []byte
-	done    chan error
+	done    chan error // nil for asynchronous pushes
 }
 
-// ManagedConnection wraps a net.Conn with:
-//
-//   - A single dedicated writer goroutine (fed by a channel) so that no
-//     two goroutines ever call the underlying net.Conn.Write concurrently.
-//     This is the fix for bug class 4 (unsynchronized concurrent writes).
-//   - Independent rolling read- and write-idle deadlines, each reset on
-//     every successful op of its own direction. This is the fix for bug
-//     class 2 (no deadlines) AND for a follow-on zombie-session defect
-//     found in production (leaf-direct-rxm, session c4ef91306259e925,
-//     frozen 68+ hours): the two deadlines used to be a single combined
-//     net.Conn.SetDeadline call, which meant an outbound-only write (e.g.
-//     an unsolicited job broadcast pushed to every session regardless of
-//     whether its peer is still alive) silently re-armed the INBOUND idle
-//     deadline too, so a genuinely dead/half-open peer that never sent a
-//     byte back could never be reaped as long as the server kept pushing
-//     writes to it. Read progress now only extends the read deadline, and
-//     writes now only extend the write deadline, so a dead peer is
-//     reaped on schedule regardless of how much unsolicited outbound
-//     traffic the server pushes at it.
-//   - A context.Context + sync.Once-guarded Close path that is safe to
-//     invoke exactly once no matter how many goroutines call it or how
-//     many times, and that never blocks on an unbuffered handoff. This is
-//     the fix for bug class 1 (goroutine/fd leak on bad login/teardown).
+// ManagedConnection serializes writes and owns a single peer's lifetime.
 type ManagedConnection struct {
 	id     uint64
 	conn   net.Conn
@@ -56,13 +52,29 @@ type ManagedConnection struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	closeOnce  sync.Once
-	closeErr   error
-	closeReasn string
+	closeOnce   sync.Once
+	closeErr    error
+	closeReason string
+	reasonMu    sync.RWMutex
 
 	writeCh  chan writeRequest
 	writerWG sync.WaitGroup
-	closed   atomic.Bool
+	// writerExited is closed when writerLoop returns. After it closes no
+	// queued request will ever get a reply, so write() can stop waiting.
+	writerExited chan struct{}
+	closed       atomic.Bool
+
+	// lastActivityNano records the UnixNano timestamp of the most
+	// recent successful Read() call. The watchdog goroutine compares
+	// time.Now() against this value to detect genuine read idle, not
+	// just "we were slow to get back to the next Read() call."
+	lastActivityNano atomic.Int64
+
+	// Each trigger records its cause before cancelling the context.
+	// The goroutine that wins closeOnce can be a different caller.
+	idleTimeoutTriggered       atomic.Bool
+	pushQueueOverflowTriggered atomic.Bool
+	requestedCloseReason       atomic.Pointer[string]
 
 	onClose func(*ManagedConnection, string)
 }
@@ -81,7 +93,7 @@ func newManagedConnection(parentCtx context.Context, id uint64, conn net.Conn, i
 		idleTimeout: idleTimeout,
 		ctx:         ctx,
 		cancel:      cancel,
-		writeCh:     make(chan writeRequest, 64),
+		writeCh:     make(chan writeRequest, outboundQueueDepth),
 		onClose:     onClose,
 	}
 
@@ -90,19 +102,24 @@ func newManagedConnection(parentCtx context.Context, id uint64, conn net.Conn, i
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
 
-	mc.armReadDeadline()
+	// Record initial activity timestamp to start the idle-timeout
+	// window. The watchdog goroutine below will close the connection
+	// if no Read() succeeds within idleTimeout of this point.
+	mc.lastActivityNano.Store(time.Now().UnixNano())
+
 	mc.armWriteDeadline()
 
+	mc.writerExited = make(chan struct{})
 	mc.writerWG.Add(1)
 	go mc.writerLoop()
 
-	// Idempotent teardown triggered by context cancellation from *any*
-	// source (explicit Close, idle-timeout watchdog, manager shutdown).
-	// This goroutine never blocks on a channel handoff — it only waits on
-	// ctx.Done() and then runs the sync.Once-guarded cleanup.
+	if mc.idleTimeout > 0 {
+		go mc.readIdleWatchdog()
+	}
+
 	go func() {
 		<-ctx.Done()
-		mc.doClose("context cancelled")
+		mc.doClose()
 	}()
 
 	return mc
@@ -122,39 +139,49 @@ func (mc *ManagedConnection) RemoteAddr() net.Addr { return mc.remote }
 // needing to know anything about "ports" as a concept itself.
 func (mc *ManagedConnection) LocalAddr() net.Addr { return mc.conn.LocalAddr() }
 
-// Context returns the connection's lifetime context. It is cancelled the
-// moment the connection starts closing (for any reason), so caller
-// goroutines (e.g. a per-connection read loop or vardiff timer) can select
-// on ctx.Done() instead of polling a closed flag. This is also the hook
-// per-connection periodic work (bug class 5) should use: derive a
-// time.Timer/Ticker scoped to this context instead of registering with
-// any shared/global scheduler.
+// Context is cancelled when teardown starts. A caller that reads EOF
+// is responsible for closing the connection.
 func (mc *ManagedConnection) Context() context.Context { return mc.ctx }
 
-// armReadDeadline resets the rolling INBOUND idle deadline on the
-// underlying socket. Called after every successful Read, plus once at
-// connection setup. It deliberately does NOT touch the write deadline:
-// only genuine inbound read progress should extend the "this connection
-// is alive" window (see the production zombie-session incident described
-// on ManagedConnection above — outbound writes must not be able to mask
-// a dead peer). If idleTimeout is zero, deadlines are disabled (not
-// recommended in production, but useful for tests that want manual
-// control).
-func (mc *ManagedConnection) armReadDeadline() {
-	if mc.idleTimeout <= 0 {
-		return
+func (mc *ManagedConnection) readIdleWatchdog() {
+	// Wake every idleTimeout/4 so a genuinely idle peer is reaped
+	// within ~1.25x idleTimeout (worst case: peer goes idle just after
+	// a watchdog tick, next tick fires at +idleTimeout/4, detects idle
+	// duration of idleTimeout/4, waits another 3 ticks = idleTimeout).
+	ticker := time.NewTicker(max(time.Nanosecond, mc.idleTimeout/4))
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			lastNano := mc.lastActivityNano.Load()
+			if lastNano == 0 {
+				// Connection closed or not yet initialized
+				// (shouldn't happen: newManagedConnection stores
+				// an initial timestamp, and this goroutine is
+				// started after that, but be defensive).
+				continue
+			}
+			idleDuration := time.Since(time.Unix(0, lastNano))
+			if idleDuration > mc.idleTimeout {
+				// Genuine idle detected: no successful Read() for
+				// > idleTimeout. Mark the idle-timeout flag so the
+				// teardown goroutine knows to record "idle timeout"
+				// as the close reason (for metrics classification),
+				// then cancel the connection's context to trigger
+				// teardown.
+				mc.idleTimeoutTriggered.Store(true)
+				mc.cancel()
+				return
+			}
+		case <-mc.ctx.Done():
+			// Connection closing for some other reason (explicit
+			// Close, manager shutdown, etc.). Stop watchdog.
+			return
+		}
 	}
-	_ = mc.conn.SetReadDeadline(time.Now().Add(mc.idleTimeout))
 }
 
-// armWriteDeadline resets the rolling OUTBOUND idle deadline on the
-// underlying socket. Called before attempting a write and again after a
-// successful write, plus once at connection setup. This still ensures
-// Write can't hang forever on a genuinely stalled/full peer, but it is
-// independent of the read deadline: a successful write must never extend
-// how long a non-responsive peer's read-idle window is considered alive.
-// If idleTimeout is zero, deadlines are disabled (not recommended in
-// production, but useful for tests that want manual control).
 func (mc *ManagedConnection) armWriteDeadline() {
 	if mc.idleTimeout <= 0 {
 		return
@@ -162,9 +189,8 @@ func (mc *ManagedConnection) armWriteDeadline() {
 	_ = mc.conn.SetWriteDeadline(time.Now().Add(mc.idleTimeout))
 }
 
-// Read reads from the underlying connection, applying and re-arming the
-// rolling idle deadline. Returns ErrConnectionClosed if the connection has
-// already been torn down.
+// Read refreshes the idle watchdog on a successful read. Outbound writes
+// do not extend the read idle interval.
 func (mc *ManagedConnection) Read(p []byte) (int, error) {
 	if mc.closed.Load() {
 		return 0, ErrConnectionClosed
@@ -173,16 +199,24 @@ func (mc *ManagedConnection) Read(p []byte) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	mc.armReadDeadline()
+	mc.lastActivityNano.Store(time.Now().UnixNano())
 	return n, nil
 }
 
-// Write enqueues payload to be written by this connection's single writer
-// goroutine and blocks until that write completes (or the connection
-// closes). This guarantees no interleaving between concurrent Write()
-// callers and gives ordered, whole-message delivery — the fix for bug
-// class 4.
+// Write queues a copy of payload and waits for the socket write result.
 func (mc *ManagedConnection) Write(payload []byte) error {
+	return mc.write(payload, nil)
+}
+
+// WriteWithin shares one time budget between enqueue and completion.
+// See ErrWriteTimeout for the delivery semantics.
+func (mc *ManagedConnection) WriteWithin(payload []byte, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	return mc.write(payload, timer.C)
+}
+
+func (mc *ManagedConnection) write(payload []byte, timeout <-chan time.Time) error {
 	if mc.closed.Load() {
 		return ErrConnectionClosed
 	}
@@ -199,22 +233,91 @@ func (mc *ManagedConnection) Write(payload []byte) error {
 	case mc.writeCh <- req:
 	case <-mc.ctx.Done():
 		return ErrConnectionClosed
+	case <-timeout:
+		return ErrWriteTimeout
 	}
 
 	select {
 	case err := <-req.done:
 		return err
+	case <-timeout:
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return ErrWriteTimeout
+		}
 	case <-mc.ctx.Done():
-		return ErrConnectionClosed
+		// The request is already queued, so the writer goroutine will
+		// either write it and reply, or fail it in drainPendingWrites.
+		// Wait for that answer instead of guessing: a peer that reads
+		// the payload, replies and hangs up (a login round trip) can
+		// cancel ctx before the writer has reported its successful
+		// write. Only once the writer has exited without replying (the
+		// request was enqueued after the final drain) is the payload
+		// known to be unsent.
+		select {
+		case err := <-req.done:
+			return err
+		case <-timeout:
+			return ErrWriteTimeout
+		case <-mc.writerExited:
+			select {
+			case err := <-req.done:
+				return err
+			default:
+				return ErrConnectionClosed
+			}
+		}
 	}
 }
 
-// writerLoop is the single goroutine ever allowed to call mc.conn.Write.
-// It drains writeCh in order until the connection's context is cancelled,
-// then drains any remaining queued requests with ErrConnectionClosed so
-// no caller blocked in Write() is left hanging.
+// TryWrite queues a push without blocking. A full queue disconnects the
+// slow peer so one connection cannot stall a broadcast.
+func (mc *ManagedConnection) TryWrite(payload []byte) error {
+	// Fast-path rejection for an already-dead connection, so a late
+	// fan-out push neither allocates nor mislabels a shutdown as an
+	// overflow.
+	if mc.closed.Load() || mc.ctx.Err() != nil {
+		return ErrConnectionClosed
+	}
+
+	// Copy payload for the same reason Write does: the writer goroutine
+	// consumes it strictly after this call returns, and here the caller
+	// is guaranteed to have moved on by then.
+	buf := make([]byte, len(payload))
+	copy(buf, payload)
+
+	// done is deliberately nil: nobody waits for this write's outcome.
+	// writerLoop/doWrite/drainPendingWrites all treat a nil done as
+	// "fire and forget" and skip the result handoff entirely.
+	select {
+	case mc.writeCh <- writeRequest{payload: buf}:
+		return nil
+	default:
+	}
+
+	// Queue full. Re-check for an in-flight teardown first: a
+	// connection already being closed has a writer goroutine that has
+	// stopped draining, so a full queue there means "closing", not
+	// "dead peer".
+	if mc.ctx.Err() != nil {
+		return ErrConnectionClosed
+	}
+
+	// Exactly one caller wins and performs the disconnect; every other
+	// concurrent overflower falls through to ErrConnectionClosed on the
+	// cancelled context below.
+	if !mc.pushQueueOverflowTriggered.CompareAndSwap(false, true) {
+		return ErrConnectionClosed
+	}
+	mc.cancel()
+	return ErrPushQueueOverflow
+}
+
 func (mc *ManagedConnection) writerLoop() {
 	defer mc.writerWG.Done()
+	defer close(mc.writerExited)
 	for {
 		select {
 		case req := <-mc.writeCh:
@@ -226,9 +329,10 @@ func (mc *ManagedConnection) writerLoop() {
 	}
 }
 
+// doWrite reports its result to the caller for synchronous writes.
 func (mc *ManagedConnection) doWrite(req writeRequest) {
 	if mc.closed.Load() {
-		req.done <- ErrConnectionClosed
+		req.reply(ErrConnectionClosed)
 		return
 	}
 	mc.armWriteDeadline()
@@ -236,37 +340,64 @@ func (mc *ManagedConnection) doWrite(req writeRequest) {
 	if err == nil {
 		mc.armWriteDeadline()
 	}
-	req.done <- err
+	req.reply(err)
 }
 
+func (r writeRequest) reply(err error) {
+	if r.done == nil {
+		return
+	}
+	r.done <- err
+}
+
+// drainPendingWrites empties writeCh without touching the socket. Called
+// exactly once, by writerLoop, on context cancellation. Blocking-Write
+// requests are failed with ErrConnectionClosed (so their callers wake
+// instead of hanging until their own ctx.Done() select fires); TryWrite
+// requests are discarded. Either way the loop runs to `default` and
+// returns, so writerLoop always exits and writerWG.Wait() in Close()
+// always completes — no goroutine leak even with a completely full
+// queue at close time.
 func (mc *ManagedConnection) drainPendingWrites() {
 	for {
 		select {
 		case req := <-mc.writeCh:
-			req.done <- ErrConnectionClosed
+			req.reply(ErrConnectionClosed)
 		default:
 			return
 		}
 	}
 }
 
-// Close tears the connection down exactly once, regardless of how many
-// goroutines call it or how many times. reason is recorded for
-// diagnostics/logging and passed to the manager's onClose hook. This is
-// the fix for bug class 1: cancelling ctx is always non-blocking (no
-// unbuffered channel handoff with no receiver like the legacy code), and
-// the actual socket teardown happens exactly once under sync.Once.
+// Close preserves the first explicit reason, cancels pending work and
+// waits for the writer and socket teardown to finish.
 func (mc *ManagedConnection) Close(reason string) error {
+	mc.requestedCloseReason.CompareAndSwap(nil, &reason)
 	mc.cancel()
 	mc.writerWG.Wait()
-	mc.doClose(reason)
+	mc.doClose()
 	return mc.closeErr
 }
 
-func (mc *ManagedConnection) doClose(reason string) {
+func (mc *ManagedConnection) doClose() {
 	mc.closeOnce.Do(func() {
+		// A later session cleanup or the context watcher can win the
+		// teardown race. Both must publish the same cause to the manager.
+		reason := "context cancelled"
+		switch {
+		case mc.pushQueueOverflowTriggered.Load():
+			reason = CloseReasonPushQueueOverflow
+		case mc.idleTimeoutTriggered.Load():
+			reason = CloseReasonIdleTimeout
+		default:
+			if requested := mc.requestedCloseReason.Load(); requested != nil {
+				reason = *requested
+			}
+		}
+		mc.reasonMu.Lock()
+		mc.closeReason = reason
+		mc.reasonMu.Unlock()
 		mc.closed.Store(true)
-		mc.closeReasn = reason
 		mc.closeErr = mc.conn.Close()
 		if mc.onClose != nil {
 			mc.onClose(mc, reason)
@@ -275,10 +406,22 @@ func (mc *ManagedConnection) doClose(reason string) {
 }
 
 // CloseReason returns why the connection was closed (empty if still open).
-func (mc *ManagedConnection) CloseReason() string { return mc.closeReasn }
+func (mc *ManagedConnection) CloseReason() string {
+	mc.reasonMu.RLock()
+	defer mc.reasonMu.RUnlock()
+	return mc.closeReason
+}
 
 // IsClosed reports whether the connection has finished tearing down.
 func (mc *ManagedConnection) IsClosed() bool { return mc.closed.Load() }
+
+// QueuedWrites reports how many outbound writes are queued and not yet
+// picked up by the writer goroutine (at most outboundQueueDepth).
+func (mc *ManagedConnection) QueuedWrites() int { return len(mc.writeCh) }
+
+// OutboundQueueDepth is the capacity of a ManagedConnection's outbound
+// queue; TryWrite treats a full queue as a dead peer.
+const OutboundQueueDepth = outboundQueueDepth
 
 // String implements fmt.Stringer for logging convenience.
 func (mc *ManagedConnection) String() string {
