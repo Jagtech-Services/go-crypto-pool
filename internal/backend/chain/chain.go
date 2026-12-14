@@ -32,13 +32,13 @@ import "context"
 // VerifyResult is the coin-agnostic outcome of checking one submitted
 // (hash, height) pair against a real node/daemon.
 type VerifyResult struct {
-	// Found reports whether the node knows about a block matching the
-	// submitted hash at all. false means "not found (yet)" — this is
-	// deliberately not treated as an error by either implementation,
-	// since a just-submitted block may simply not have propagated to
-	// the queried node yet; callers should leave the block pending and
-	// re-check later rather than treating this as a hard failure.
+	// Found means the lookup produced chain evidence for this height.
+	// When false, check NodeBehind before applying a missing-block timeout.
 	Found bool
+
+	// NodeBehind means the node is still syncing or has yet to reach the
+	// requested height. It cannot tell us whether the block is missing.
+	NodeBehind bool
 
 	// Orphaned reports whether the submitted hash, despite once being a
 	// real block the node had validated, is NOT (or is no longer) part

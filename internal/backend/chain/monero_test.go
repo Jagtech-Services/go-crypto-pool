@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -46,7 +47,7 @@ func TestMoneroVerifier_CanonicalAndConfirmed(t *testing.T) {
 		return map[string]any{
 			"status": "OK",
 			"block_header": map[string]any{
-				"hash":   "deadbeef",
+				"hash":   strings.Repeat("deadbeef", 8),
 				"height": height,
 				"depth":  60,
 				"reward": 600000000000,
@@ -56,7 +57,7 @@ func TestMoneroVerifier_CanonicalAndConfirmed(t *testing.T) {
 	defer srv.Close()
 
 	v := NewMoneroVerifier(srv.URL)
-	got, err := v.Verify(context.Background(), "deadbeef", 12345)
+	got, err := v.Verify(context.Background(), strings.Repeat("deadbeef", 8), 12345)
 	if err != nil {
 		t.Fatalf("Verify: unexpected error: %v", err)
 	}
@@ -76,7 +77,7 @@ func TestMoneroVerifier_Orphaned(t *testing.T) {
 		return map[string]any{
 			"status": "OK",
 			"block_header": map[string]any{
-				"hash":   "canonicalhash",
+				"hash":   strings.Repeat("a1", 32),
 				"height": height,
 				"depth":  5,
 			},
@@ -85,15 +86,15 @@ func TestMoneroVerifier_Orphaned(t *testing.T) {
 	defer srv.Close()
 
 	v := NewMoneroVerifier(srv.URL)
-	got, err := v.Verify(context.Background(), "submittedhash", 12345)
+	got, err := v.Verify(context.Background(), strings.Repeat("b2", 32), 12345)
 	if err != nil {
 		t.Fatalf("Verify: unexpected error: %v", err)
 	}
 	if !got.Found || !got.Orphaned {
 		t.Fatalf("Verify: got Found=%v Orphaned=%v, want Found=true Orphaned=true", got.Found, got.Orphaned)
 	}
-	if got.CanonicalHash != "canonicalhash" {
-		t.Fatalf("Verify: got CanonicalHash=%s, want canonicalhash", got.CanonicalHash)
+	if got.CanonicalHash != strings.Repeat("a1", 32) {
+		t.Fatalf("Verify: got unexpected CanonicalHash=%s", got.CanonicalHash)
 	}
 }
 
@@ -104,12 +105,12 @@ func TestMoneroVerifier_HeightNotReachedYet(t *testing.T) {
 	defer srv.Close()
 
 	v := NewMoneroVerifier(srv.URL)
-	got, err := v.Verify(context.Background(), "deadbeef", 999999999)
+	got, err := v.Verify(context.Background(), strings.Repeat("deadbeef", 8), 999999999)
 	if err != nil {
 		t.Fatalf("Verify: unexpected error: %v", err)
 	}
-	if got.Found {
-		t.Fatalf("Verify: got Found=true, want false for a not-yet-reached height")
+	if got.Found || !got.NodeBehind {
+		t.Fatalf("expected a lagging node, got %+v", got)
 	}
 }
 
@@ -120,7 +121,7 @@ func TestMoneroVerifier_OtherRPCErrorPropagates(t *testing.T) {
 	defer srv.Close()
 
 	v := NewMoneroVerifier(srv.URL)
-	_, err := v.Verify(context.Background(), "deadbeef", 100)
+	_, err := v.Verify(context.Background(), strings.Repeat("deadbeef", 8), 100)
 	if err == nil {
 		t.Fatal("Verify: expected an error for a non-height-related RPC failure, got nil")
 	}
@@ -128,7 +129,49 @@ func TestMoneroVerifier_OtherRPCErrorPropagates(t *testing.T) {
 
 func TestMoneroVerifier_NegativeHeight(t *testing.T) {
 	v := NewMoneroVerifier("http://unused.invalid")
-	if _, err := v.Verify(context.Background(), "deadbeef", -1); err == nil {
+	if _, err := v.Verify(context.Background(), strings.Repeat("deadbeef", 8), -1); err == nil {
 		t.Fatal("Verify: expected an error for a negative height")
+	}
+}
+
+func TestMoneroVerifierRequiresCanonicalHeader(t *testing.T) {
+	for name, header := range map[string]any{
+		"no header":     nil,
+		"short hash":    map[string]any{"height": 8, "hash": "1234"},
+		"nonhex hash":   map[string]any{"height": 8, "hash": strings.Repeat("zz", 32)},
+		"missing hash":  map[string]any{"height": 8},
+		"wrong height":  map[string]any{"height": 7, "hash": strings.Repeat("cafe", 16)},
+		"orphan header": map[string]any{"height": 8, "hash": strings.Repeat("cafe", 16), "orphan_status": true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := moneroTestServer(t, func(float64) (any, *moneroVerifierRPCError) {
+				return map[string]any{"status": "OK", "block_header": header}, nil
+			})
+			defer srv.Close()
+			got, err := NewMoneroVerifier(srv.URL).Verify(context.Background(), strings.Repeat("deadbeef", 8), 8)
+			if err == nil || got.Orphaned || got.Found {
+				t.Fatalf("inconclusive reply resolved the block: %+v, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestMoneroVerifierRejectsInconclusiveDaemonResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		untrusted bool
+	}{
+		{http.StatusServiceUnavailable, false},
+		{http.StatusOK, true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprintf(w, `{"result":{"status":"OK","untrusted":%t,"block_header":{"height":8,"hash":"%s","depth":60}}}`, tc.untrusted, strings.Repeat("ab", 32))
+		}))
+		got, err := NewMoneroVerifier(srv.URL).Verify(t.Context(), strings.Repeat("cd", 32), 8)
+		srv.Close()
+		if err == nil || got.Found || got.Orphaned {
+			t.Fatalf("status %d, untrusted=%v: got %+v, err=%v", tc.status, tc.untrusted, got, err)
+		}
 	}
 }

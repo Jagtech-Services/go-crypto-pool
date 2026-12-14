@@ -65,11 +65,9 @@ type Block struct {
 	Difficulty int64
 	Value      *int64
 
-	// InsertedAt mirrors db.PendingBlock.InsertedAt -- this backend's
-	// own receipt time for this block row, used only by RunOnce's
-	// pending-blocks-age gauge (see PROD_HARDENING_REVIEW.md finding
-	// #11 and Config.Metrics' doc comment). checkBlock never reads
-	// this field itself.
+	// InsertedAt is the backend's receipt time from db.PendingBlock.
+	// Both the pending age gauge and StuckTimeout use this timestamp.
+	// A zero value means that the age is unknown.
 	InsertedAt time.Time
 }
 
@@ -206,39 +204,12 @@ type Config struct {
 	// no-op.
 	Debug *leaflib.DebugLogger
 
-	// StuckTimeout is how long a chain-unresolved pending block (Verify
-	// error, not-found, or below-maturity-depth) may sit before checkBlock
-	// auto-marks it invalid+unlocked instead of retrying it forever. Zero
-	// (the default) disables this entirely — existing forever-retry
-	// behavior for chain-unresolved blocks. Does NOT apply to
-	// outcomePayoutRetry (a confirmed-mature block whose payout failed) —
-	// that case always retries forever regardless of this setting; money
-	// already confirmed owed must never time out.
-	//
-	// When non-zero, checkBlock compares it against time.Since(b.
-	// InsertedAt) -- this backend's own receipt time for the block row,
-	// the same field RunOnce's pending-blocks-age gauge already uses (see
-	// Block.InsertedAt's doc comment) -- NOT against how long the block
-	// has specifically been in any one of the three chain-unresolved
-	// states individually. A block that, say, spent 20 minutes erroring
-	// and then 15 more minutes below maturity depth still trips at 30
-	// minutes total, not 30 minutes in either state alone; this package
-	// does not track a per-state clock, only "how long has this row been
-	// sitting unresolved since we first saw it".
-	//
-	// The resulting write is byte-for-byte identical to the genuine
-	// on-chain orphan path's SetBlockStatus(ctx, b.ID, false, true) call
-	// -- from the DB's point of view a stuck-disabled block and a real
-	// orphan look the same (invalid, unlocked, dead, never retried
-	// again). They are DELIBERATELY kept distinguishable everywhere else
-	// that matters: a distinct blockOutcome (outcomeStuckDisabled, never
-	// outcomeOrphaned), a distinct metrics.UnlockerBlocksTotal outcome
-	// label (metrics.UnlockerOutcomeStuckDisabled, never
-	// UnlockerOutcomeOrphaned), and a distinct, differently-worded log
-	// line -- so an operator investigating a dead block later can always
-	// tell "the chain told us this was reorged off" apart from "we gave
-	// up waiting after StuckTimeout and nothing had happened yet", even
-	// though the row itself can no longer say which happened.
+	// StuckTimeout is the minimum age since InsertedAt at which a
+	// successful lookup reporting a missing block can mark it invalid
+	// and unlocked. A nonpositive duration disables this timeout.
+	// Verifier errors, a node behind the requested height, and blocks
+	// still accumulating confirmations always remain eligible for retry.
+	// The clock starts at receipt even if earlier lookups failed.
 	StuckTimeout time.Duration
 }
 
@@ -279,33 +250,14 @@ type PassResult struct {
 	// retry. A steadily non-zero count here means the same block(s)
 	// are failing every tick and need a human.
 	PayoutRetries int
-	// StuckDisabled counts blocks this pass auto-marked invalid+
-	// unlocked purely because they sat in one of the three
-	// chain-unresolved states (Verify error, not-found, or
-	// below-maturity-depth) longer than Config.StuckTimeout — see
-	// checkBlock's outcomeStuckDisabled branch. Zero for every pass
-	// while Config.StuckTimeout is 0 (the disabled default).
-	// Deliberately NOT folded into Orphaned: an Orphaned block was
-	// affirmatively told by the real chain that it was reorged off; a
-	// StuckDisabled block's chain status was NEVER resolved at
-	// all — this pass simply gave up waiting on it. A non-zero count
-	// here is worth an operator's attention (it means at least one
-	// block never got a definitive chain answer within StuckTimeout),
-	// but it is not the same incident as a genuine orphan and must
-	// not be read as one.
+	// StuckDisabled counts missing blocks marked invalid and unlocked
+	// after StuckTimeout. Explicit orphans count toward Orphaned.
 	StuckDisabled int
 }
 
-// RunOnce performs exactly one poll pass: for every algo configured in
-// cfg.Coins, fetches its pending blocks and verifies each one against
-// that algo's ChainVerifier, writing back a status update for every
-// block whose chain status resolved definitively (matured or
-// orphaned). Blocks whose ChainVerifier.Verify call itself errored,
-// which are simply not yet found or not yet mature, or which matured
-// but whose payout run failed, are left pending untouched — see
-// checkBlock's doc comment for the exact decision table (and, for
-// that last case, why leaving the block pending is what makes the
-// payout automatically retried instead of silently dropped).
+// RunOnce verifies each configured algo's pending blocks once. It writes
+// status changes for mature blocks after a successful payout, explicit
+// orphans, and missing blocks that have reached Config.StuckTimeout.
 //
 // Every block still pending at the end of this pass (whether because
 // checkBlock returned an error or because it genuinely is not yet
@@ -395,7 +347,7 @@ func (u *Unlocker) RunOnce(ctx context.Context) PassResult {
 				u.observeOutcome(algo, metrics.UnlockerOutcomeOrphaned)
 			case outcome == outcomeStuckDisabled:
 				total.StuckDisabled++
-				u.logf("unlocker: %s: block id=%d height=%d hash=%s: auto-disabled after %s pending without resolving on chain, marking invalid+unlocked", algo, b.ID, b.Height, b.Hash, u.cfg.StuckTimeout)
+				u.logf("unlocker: %s: block id=%d height=%d hash=%s: auto-disabled after %s pending, node reported block missing, marking invalid+unlocked", algo, b.ID, b.Height, b.Hash, u.cfg.StuckTimeout)
 				u.observeOutcome(algo, metrics.UnlockerOutcomeStuckDisabled)
 			default:
 				total.Pending++
@@ -500,83 +452,42 @@ const (
 	// deliberately left in the pending queue for the next pass. See
 	// checkBlock's decision table.
 	outcomePayoutRetry
-	// outcomeStuckDisabled — the block is still in one of the three
-	// chain-unresolved states (Verify error, not-found, or
-	// below-maturity-depth) after every other check above ran and
-	// found no resolution, AND it has now been sitting pending longer
-	// than Config.StuckTimeout. checkBlock writes the exact same
-	// SetBlockStatus(ctx, b.ID, false, true) an orphan gets, but this
-	// is a distinct outcome value on purpose -- see Config.
-	// StuckTimeout's doc comment for why a timeout give-up must stay
-	// distinguishable from a real, chain-confirmed orphan everywhere
-	// outside the raw DB row itself (metrics, logs). Never reached for
-	// a block that resolved this same tick to outcomeMatured/
-	// outcomeOrphaned/outcomePayoutRetry -- see checkBlock's decision
-	// table for exactly where this is checked.
+	// A missing block that timed out gets the same status as an orphan
+	// but a distinct log message and metric.
 	outcomeStuckDisabled
 )
 
-// checkBlock verifies one pending block and, for the outcomes that
-// resolve its status definitively, writes that resolution back via
-// u.repo.SetBlockStatus. The decision table:
+// resolveCoinConfig picks the right CoinConfig for block b:
+// b.MergeMineChain non-nil (a secondary merge-mined-chain leg, e.g.
+// "TARI") routes to Config.MergeMineChainVerifiers[*b.MergeMineChain];
+// b.MergeMineChain nil (the primary leg -- Monero, for ALGO_RXM, or
+// simply "this algo's only chain" for every non-merge-mined algo)
+// routes to Config.Coins[b.Algo] exactly as before this field existed.
+// ok is false when the resolved map has no entry for the relevant key
+// -- callers must treat that as "leave this block pending", NOT as an
+// error (mirrors Config.Coins' own established "no entry configured
+// = never polled" convention; a genuinely misconfigured/not-yet-
+// configured merge-mined chain is a deployment gap to fix, not a bug
+// to crash on).
+func (u *Unlocker) resolveCoinConfig(b Block) (CoinConfig, bool) {
+	if b.MergeMineChain != nil {
+		cfg, ok := u.cfg.MergeMineChainVerifiers[*b.MergeMineChain]
+		return cfg, ok
+	}
+	cfg, ok := u.cfg.Coins[b.Algo]
+	return cfg, ok
+}
+
+// checkBlock uses the verifier and maturity depth selected by RunOnce
+// for the primary or merge-mined chain. Its decision table follows.
 //
-//   - Verify returns an error: outcomePending, err — a genuine RPC/
-//     operational failure. The block is left untouched (not marked
-//     anything) so the next poll pass retries it; this is NOT the same
-//     as "not found", which is a normal, expected outcome (see below).
-//   - Verify succeeds but VerifyResult.Found is false: outcomePending,
-//     nil — the block simply hasn't propagated to/been seen by the
-//     queried node yet. Expected for a just-submitted block; retried
-//     next pass.
-//   - Verify succeeds, Found, and Orphaned: outcomeOrphaned — this
-//     block was real but has been reorged off the canonical chain.
-//     SetBlockStatus(valid=false, unlocked=true) marks it dead and
-//     final; it will never be retried again (no reorg-of-a-reorg
-//     recovery path in this pass — an operator can always fix a row
-//     by hand if a coin's chain somehow un-orphans a block later,
-//     which none of the coins this codebase supports actually do).
-//     No payout is triggered for an orphan, obviously.
-//   - Verify succeeds, Found, not Orphaned, Confirmations <
-//     coinCfg.MaturityDepth: outcomePending, nil — still confirming,
-//     retried next pass.
-//   - Verify succeeds, Found, not Orphaned, Confirmations >=
-//     coinCfg.MaturityDepth: MATURED. The payout runs FIRST, and only
-//     if it succeeds is SetBlockStatus(valid=true, unlocked=true)
-//     written (outcomeMatured). If the payout fails, nothing is
-//     written at all and the block stays pending (outcomePayoutRetry).
-//
-// # The StuckTimeout override on the three chain-unresolved branches
-//
-// Each of the first three bullets above (Verify error / not-found /
-// below-maturity-depth) is a "chain-unresolved" outcome: checkBlock
-// genuinely does not yet know this block's real fate. Immediately
-// before any of those three bullets returns its plain outcomePending,
-// checkBlock additionally checks whether Config.StuckTimeout is
-// non-zero AND time.Since(b.InsertedAt) >= Config.StuckTimeout. If so,
-// the block is NOT left pending: it is instead auto-marked
-// SetBlockStatus(ctx, b.ID, false, true) -- identical to the orphan
-// write above -- and outcomeStuckDisabled is returned instead of
-// outcomePending. Config.StuckTimeout == 0 (the default) disables this
-// entirely, restoring the plain forever-retry behavior every one of
-// those three bullets had before this check existed.
-//
-// This override is deliberately NOT reachable from the Orphaned
-// bullet (already a terminal, definitively-resolved outcome) or from
-// either MATURED/outcomePayoutRetry bullet below (the block's chain
-// status there is already settled -- it is mature; only whether the
-// payout committed is still open, and that must retry forever with no
-// timeout regardless of Config.StuckTimeout, by design -- see
-// PayoutTrigger's and Config.StuckTimeout's own doc comments). A block
-// that resolves to any of those on a given tick can never also come
-// back as outcomeStuckDisabled that same tick, no matter how old
-// b.InsertedAt is.
-//
-// coinCfg here is the CALLER-RESOLVED CoinConfig for b: RunOnce picks
-// it from Config.MergeMineChainVerifiers[b.MergeMineChain] when
-// b.MergeMineChain is non-nil, or Config.Coins[b.Algo] otherwise —
-// see resolveCoinConfig's doc comment. checkBlock itself has no
-// awareness of that routing; it just verifies against whichever
-// Verifier it was handed.
+//   - A verification error leaves the block pending and reports the error.
+//   - A node behind the requested height leaves the block pending.
+//   - A missing block stays pending until Config.StuckTimeout permits
+//     marking it invalid and unlocked.
+//   - An explicit orphan is marked invalid and unlocked immediately.
+//   - A canonical block below maturity stays pending regardless of age.
+//   - A mature block is unlocked only after any configured payout succeeds.
 //
 // # Why the payout runs before the status write
 //
@@ -624,27 +535,6 @@ const (
 // tick) and it is the correct trade: real money owed to miners must
 // not be able to silently disappear because a payout raised an error
 // once.
-//
-// resolveCoinConfig picks the right CoinConfig for block b:
-// b.MergeMineChain non-nil (a secondary merge-mined-chain leg, e.g.
-// "TARI") routes to Config.MergeMineChainVerifiers[*b.MergeMineChain];
-// b.MergeMineChain nil (the primary leg -- Monero, for ALGO_RXM, or
-// simply "this algo's only chain" for every non-merge-mined algo)
-// routes to Config.Coins[b.Algo] exactly as before this field existed.
-// ok is false when the resolved map has no entry for the relevant key
-// -- callers must treat that as "leave this block pending", NOT as an
-// error (mirrors Config.Coins' own established "no entry configured
-// = never polled" convention; a genuinely misconfigured/not-yet-
-// configured merge-mined chain is a deployment gap to fix, not a bug
-// to crash on).
-func (u *Unlocker) resolveCoinConfig(b Block) (CoinConfig, bool) {
-	if b.MergeMineChain != nil {
-		cfg, ok := u.cfg.MergeMineChainVerifiers[*b.MergeMineChain]
-		return cfg, ok
-	}
-	cfg, ok := u.cfg.Coins[b.Algo]
-	return cfg, ok
-}
 func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) (blockOutcome, error) {
 	if coinCfg.Verifier == nil {
 		return outcomePending, fmt.Errorf("no ChainVerifier configured for this algo")
@@ -652,16 +542,19 @@ func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) 
 
 	result, err := coinCfg.Verifier.Verify(ctx, b.Hash, b.Height)
 	if err != nil {
-		if outcome, serr, fired := u.checkStuckTimeout(ctx, b); fired {
-			return outcome, serr
-		}
 		return outcomePending, fmt.Errorf("verify: %w", err)
 	}
-	if !result.Found {
-		if outcome, serr, fired := u.checkStuckTimeout(ctx, b); fired {
-			return outcome, serr
-		}
+	if result.NodeBehind {
 		return outcomePending, nil
+	}
+	if !result.Found {
+		if u.cfg.StuckTimeout <= 0 || b.InsertedAt.IsZero() || time.Since(b.InsertedAt) < u.cfg.StuckTimeout {
+			return outcomePending, nil
+		}
+		if err := u.repo.SetBlockStatus(ctx, b.ID, false, true); err != nil {
+			return outcomePending, fmt.Errorf("marking missing block invalid+unlocked after %s: %w", u.cfg.StuckTimeout, err)
+		}
+		return outcomeStuckDisabled, nil
 	}
 	if result.Orphaned {
 		if err := u.repo.SetBlockStatus(ctx, b.ID, false, true); err != nil {
@@ -670,9 +563,6 @@ func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) 
 		return outcomeOrphaned, nil
 	}
 	if result.Confirmations < coinCfg.MaturityDepth {
-		if outcome, serr, fired := u.checkStuckTimeout(ctx, b); fired {
-			return outcome, serr
-		}
 		return outcomePending, nil
 	}
 
@@ -707,45 +597,4 @@ func (u *Unlocker) checkBlock(ctx context.Context, b Block, coinCfg CoinConfig) 
 		return outcomePending, fmt.Errorf("marking matured block unlocked (its payout already applied; the next poll pass will re-attempt this write and re-running the payout is a no-op): %w", err)
 	}
 	return outcomeMatured, nil
-}
-
-// checkStuckTimeout is checkBlock's shared gate for the StuckTimeout
-// override -- called from each of the three chain-unresolved branches
-// (Verify error, not-found, below-maturity-depth) immediately before
-// they would otherwise return a plain outcomePending. See Config.
-// StuckTimeout's and checkBlock's own doc comments for the full
-// rationale; this method only implements the mechanics.
-//
-// fired reports whether this call actually decided the block's fate:
-// false means "Config.StuckTimeout is 0, or b hasn't been pending long
-// enough yet -- proceed with whatever plain outcomePending/err the
-// caller was already about to return", and the returned (outcome,
-// err) pair MUST be ignored by the caller in that case. true means
-// this call's own (outcome, err) return is what the caller should
-// return instead, REPLACING (not wrapping/combining with) whatever
-// error the caller's own branch was about to report -- in particular,
-// a Verify error that also trips this timeout is reported purely as
-// outcomeStuckDisabled, never as outcomeStuckDisabled-with-the-
-// original-verify-error-attached, since RunOnce's outcome switch
-// checks err != nil first and would otherwise miscount a successful
-// auto-disable as a plain error.
-//
-// A zero b.InsertedAt (e.g. a legacy row from before this field
-// existed, or a test fixture that never set it) is deliberately
-// treated as "not yet eligible" rather than as "infinitely old" --
-// time.Since(zero value) would otherwise be a huge duration and
-// auto-disable such a row on the very first poll pass it's seen on,
-// which is never the intent (mirrors trackPending's identical zero-
-// value guard for the same reason).
-func (u *Unlocker) checkStuckTimeout(ctx context.Context, b Block) (outcome blockOutcome, err error, fired bool) {
-	if u.cfg.StuckTimeout <= 0 {
-		return outcomePending, nil, false
-	}
-	if b.InsertedAt.IsZero() || time.Since(b.InsertedAt) < u.cfg.StuckTimeout {
-		return outcomePending, nil, false
-	}
-	if err := u.repo.SetBlockStatus(ctx, b.ID, false, true); err != nil {
-		return outcomePending, fmt.Errorf("marking stuck (chain-unresolved for longer than StuckTimeout=%s) block invalid+unlocked: %w", u.cfg.StuckTimeout, err), true
-	}
-	return outcomeStuckDisabled, nil, true
 }
