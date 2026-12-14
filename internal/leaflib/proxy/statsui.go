@@ -75,11 +75,7 @@ const statsPageHTML = `<!DOCTYPE html>
 <meta charset="utf-8">
 <title>leaf-proxy stats</title>
 <script>
-  // Applied as early as possible (before first paint) to avoid a
-  // light-then-dark flash on reload -- see DISPATCH_BRIEF_ADDENDUM_
-  // DARKMODE.md section 1. Default (no stored preference yet) stays
-  // the existing light palette -- opt-in only, never a surprise
-  // behavior change for an operator who never touches the toggle.
+  // Apply the saved theme before first paint.
   (function() {
     if (localStorage.getItem('leaf-proxy-stats-theme') === 'dark') {
       document.documentElement.setAttribute('data-theme', 'dark');
@@ -132,7 +128,7 @@ const statsPageHTML = `<!DOCTYPE html>
       <select id="refresh-select" onchange="leafProxySetRefresh(this.value)">
         <option value="0">Off</option>
         <option value="5000">5s</option>
-        <option value="10000">10s</option>
+        <option value="10000" selected>10s</option>
         <option value="30000">30s</option>
         <option value="60000">60s</option>
       </select>
@@ -151,46 +147,31 @@ const statsPageHTML = `<!DOCTYPE html>
       }
     }
 
-    function leafProxySetRefresh(ms) {
-      localStorage.setItem('leaf-proxy-stats-refresh-ms', ms);
+    var refreshKey = 'leaf-proxy-stats-refresh-ms';
+    var refreshSelect = document.getElementById('refresh-select');
+    var refreshTimer;
+
+    function scheduleRefresh(value) {
+      clearTimeout(refreshTimer);
+      // Accept only values offered by the control. Missing or obsolete
+      // preferences fall back to the default ten-second interval.
+      refreshSelect.value = value;
+      if (refreshSelect.selectedIndex < 0) refreshSelect.value = '10000';
+      var ms = Number(refreshSelect.value);
+      if (ms > 0) {
+        refreshTimer = setTimeout(function() { location.reload(); }, ms);
+      }
     }
 
-    (function() {
-      // Default (10000ms / 10s) matches today's existing hardcoded
-      // <meta http-equiv="refresh" content="10"> behavior exactly
-      // when an operator has never touched the control -- see
-      // DISPATCH_BRIEF_ADDENDUM_DARKMODE.md section 2.
-      var stored = localStorage.getItem('leaf-proxy-stats-refresh-ms');
-      var intervalMs = stored === null ? 10000 : parseInt(stored, 10);
-      if (isNaN(intervalMs)) {
-        intervalMs = 10000;
-      }
-      var select = document.getElementById('refresh-select');
-      if (select) {
-        select.value = String(intervalMs);
-      }
-      scheduleRefresh();
+    function leafProxySetRefresh(value) {
+      scheduleRefresh(value);
+      localStorage.setItem(refreshKey, value);
+    }
 
-      function scheduleRefresh() {
-        // Re-read the stored value at schedule-time (not only once
-        // at the top of this script) so selecting "Off" on THIS page
-        // load correctly prevents the already-scheduled timer, per
-        // the addendum's explicit requirement.
-        var current = localStorage.getItem('leaf-proxy-stats-refresh-ms');
-        var ms = current === null ? 10000 : parseInt(current, 10);
-        if (isNaN(ms) || ms <= 0) {
-          return;
-        }
-        setTimeout(function() {
-          var latest = localStorage.getItem('leaf-proxy-stats-refresh-ms');
-          var latestMs = latest === null ? 10000 : parseInt(latest, 10);
-          if (isNaN(latestMs) || latestMs <= 0) {
-            return;
-          }
-          location.reload();
-        }, ms);
-      }
-    })();
+    window.addEventListener('storage', function(event) {
+      if (event.key === refreshKey || event.key === null) scheduleRefresh(event.newValue);
+    });
+    scheduleRefresh(localStorage.getItem(refreshKey));
   </script>
 
   <div class="cards">
@@ -296,9 +277,7 @@ func formatHashrate(hz float64) string {
 }
 
 // StatsHTMLHandler serves the basic stats UI page described above,
-// rendered fresh from Stats() on every request — no caching, no
-// client-side JS, mirrors internal/leaflib/solo/statsui.go's
-// StatsHTMLHandler exactly.
+// rendered fresh from Stats() on each request.
 func (s *Server) StatsHTMLHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := s.Stats()
