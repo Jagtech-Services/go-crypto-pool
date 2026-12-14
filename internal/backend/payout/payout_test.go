@@ -3,6 +3,7 @@ package payout
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,6 +73,24 @@ func itoa(n int64) string {
 
 func (f *fakeRepo) SharesAtHeight(_ context.Context, algo, poolType string, height int64) ([]ShareRow, error) {
 	return f.sharesByKey[key(algo, poolType, height)], nil
+}
+
+func (f *fakeRepo) PreviousPPLNSHeight(_ context.Context, algo string, before int64) (int64, error) {
+	var previous int64
+	for k, rows := range f.sharesByKey {
+		suffix, ok := strings.CutPrefix(k, algo+"/PPLNS/")
+		if !ok || len(rows) == 0 {
+			continue
+		}
+		h, err := strconv.ParseInt(suffix, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		if h < before && h > previous {
+			previous = h
+		}
+	}
+	return previous, nil
 }
 
 func (f *fakeRepo) SoloShare(_ context.Context, algo string, height int64) (ShareRow, bool, error) {
@@ -178,7 +197,7 @@ func TestRunForMaturedBlock_DispatchesByPoolTypeAndApplies(t *testing.T) {
 	}
 	c := New(repo, testConfig())
 
-	result, err := c.RunForMaturedBlock(context.Background(), 11, "RXM", "TESTNET", "PPS", 100, 1000, &reward)
+	result, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 11, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 100, Difficulty: 1000, Reward: reward})
 	if err != nil {
 		t.Fatalf("RunForMaturedBlock(PPS): %v", err)
 	}
@@ -192,7 +211,7 @@ func TestRunForMaturedBlock_DispatchesByPoolTypeAndApplies(t *testing.T) {
 		t.Fatalf("RunForMaturedBlock(PPS): expected alice to be credited, got %v", repo.creditedAddresses(11))
 	}
 
-	if _, err := c.RunForMaturedBlock(context.Background(), 12, "RXM", "TESTNET", "SOLO", 100, 1000, &reward); err != nil {
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 12, Algo: "RXM", Network: "TESTNET", PoolType: "SOLO", Height: 100, Difficulty: 1000, Reward: reward}); err != nil {
 		t.Fatalf("RunForMaturedBlock(SOLO): %v", err)
 	}
 	if !repo.creditedAddress(12, "solo-winner") {
@@ -217,7 +236,7 @@ func TestRunForMaturedBlock_SecondRunForSameBlockIsANoOp(t *testing.T) {
 	}}
 	c := New(repo, testConfig())
 
-	first, err := c.RunForMaturedBlock(context.Background(), 42, "RXM", "TESTNET", "PPS", 100, 1000, &reward)
+	first, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 42, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 100, Difficulty: 1000, Reward: reward})
 	if err != nil {
 		t.Fatalf("RunForMaturedBlock (first): %v", err)
 	}
@@ -225,7 +244,7 @@ func TestRunForMaturedBlock_SecondRunForSameBlockIsANoOp(t *testing.T) {
 		t.Fatalf("RunForMaturedBlock (first): got %+v, want a real credited run", first)
 	}
 
-	second, err := c.RunForMaturedBlock(context.Background(), 42, "RXM", "TESTNET", "PPS", 100, 1000, &reward)
+	second, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 42, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 100, Difficulty: 1000, Reward: reward})
 	if err != nil {
 		t.Fatalf("RunForMaturedBlock (second): got an error, want a clean no-op: %v", err)
 	}
@@ -265,7 +284,7 @@ func TestRunForMaturedBlock_PendingClaimIsRefusedNotRetried(t *testing.T) {
 	}
 	c := New(repo, testConfig())
 
-	result, err := c.RunForMaturedBlock(context.Background(), 7, "RXM", "TESTNET", "PPS", 100, 1000, &reward)
+	result, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 7, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 100, Difficulty: 1000, Reward: reward})
 	if !errors.Is(err, errFakePending) {
 		t.Fatalf("RunForMaturedBlock: got err=%v result=%+v, want the PENDING refusal to propagate", err, result)
 	}
@@ -274,13 +293,13 @@ func TestRunForMaturedBlock_PendingClaimIsRefusedNotRetried(t *testing.T) {
 	}
 }
 
-// TestRunForMaturedBlock_NilRewardIsAnError confirms a block whose
+// TestRunForMaturedBlock_ZeroRewardIsAnError confirms a block whose
 // blocks.value column hasn't been populated yet is refused rather
 // than silently treated as a zero-reward payout cycle.
-func TestRunForMaturedBlock_NilRewardIsAnError(t *testing.T) {
+func TestRunForMaturedBlock_ZeroRewardIsAnError(t *testing.T) {
 	c := New(&fakeRepo{}, testConfig())
-	if _, err := c.RunForMaturedBlock(context.Background(), 1, "RXM", "TESTNET", "PPS", 100, 1000, nil); err == nil {
-		t.Fatal("RunForMaturedBlock: got nil error for a nil blockReward, want an error")
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 1, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 100, Difficulty: 1000, Reward: 0}); err == nil {
+		t.Fatal("RunForMaturedBlock: got nil error for a zero reward, want an error")
 	}
 }
 
@@ -291,7 +310,7 @@ func TestRunForMaturedBlock_NilRewardIsAnError(t *testing.T) {
 func TestRunForMaturedBlock_UnsupportedPoolTypeIsAnError(t *testing.T) {
 	reward := int64(1000)
 	c := New(&fakeRepo{}, testConfig())
-	if _, err := c.RunForMaturedBlock(context.Background(), 1, "RXM", "TESTNET", "PROP", 100, 1000, &reward); err == nil {
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 1, Algo: "RXM", Network: "TESTNET", PoolType: "PROP", Height: 100, Difficulty: 1000, Reward: reward}); err == nil {
 		t.Fatal("RunForMaturedBlock: got nil error for pool_type PROP, want an error")
 	}
 }
@@ -303,7 +322,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	reward := int64(1000)
 	repo := &fakeRepo{
 		sharesByKey: map[string][]ShareRow{
-			key("RXM", "PPS", 5): {{Shares: 10, PaymentAddress: "alice"}},
+			key("RXM", "PPS", 5): {{Shares: 10, PaymentAddress: "alice", FoundBlock: true, TariBlockHash: "test-tari"}},
 		},
 		currencyByBlock: map[int64]string{5: "XMR", 7: "XTM"},
 	}
@@ -312,7 +331,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	cfg.Metrics = m
 	c := New(repo, cfg)
 
-	if _, err := c.RunForMaturedBlock(context.Background(), 5, "RXM", "TESTNET", "PPS", 5, 100, &reward); err != nil {
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 5, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 5, Difficulty: 100, Reward: reward}); err != nil {
 		t.Fatalf("RunForMaturedBlock: %v", err)
 	}
 
@@ -328,7 +347,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 	// counted as already_applied (not success) and must NOT add to
 	// payout_amount_credited_total again — otherwise every unlocker
 	// retry would inflate the pool's credited total.
-	if _, err := c.RunForMaturedBlock(context.Background(), 5, "RXM", "TESTNET", "PPS", 5, 100, &reward); err != nil {
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 5, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 5, Difficulty: 100, Reward: reward}); err != nil {
 		t.Fatalf("RunForMaturedBlock (re-run): %v", err)
 	}
 	if got := testutil.ToFloat64(m.PayoutCyclesTotal.WithLabelValues("RXM", "PPS", metrics.PayoutResultAlreadyApplied)); got != 1 {
@@ -343,7 +362,7 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 
 	// A failing cycle (unsupported pool_type) must be counted as an
 	// error, not a success, and must not add to amount credited.
-	if _, err := c.RunForMaturedBlock(context.Background(), 6, "RXM", "TESTNET", "PROP", 5, 100, &reward); err == nil {
+	if _, err := c.RunForMaturedBlock(context.Background(), MaturedBlock{ID: 6, Algo: "RXM", Network: "TESTNET", PoolType: "PROP", Height: 5, Difficulty: 100, Reward: reward}); err == nil {
 		t.Fatal("expected an error for pool_type PROP")
 	}
 	if got := testutil.ToFloat64(m.PayoutCyclesTotal.WithLabelValues("RXM", "PROP", metrics.PayoutResultError)); got != 1 {
@@ -352,7 +371,8 @@ func TestRunForMaturedBlock_RecordsMetrics(t *testing.T) {
 
 	// The second leg shares RXM, network and height with the first.
 	// Its credit unit comes from the repository's recorded block.
-	secondary, err := c.RunForMaturedBlock(t.Context(), 7, "RXM", "TESTNET", "PPS", 5, 100, &reward)
+	leg := "TARI"
+	secondary, err := c.RunForMaturedBlock(t.Context(), MaturedBlock{ID: 7, Algo: "RXM", Network: "TESTNET", PoolType: "PPS", Height: 5, Difficulty: 100, Reward: reward, Hash: "test-tari", MergeMineChain: &leg})
 	if err != nil || secondary.Currency != "XTM" || secondary.TotalPaid <= 0 {
 		t.Fatalf("secondary payout = %+v, err = %v", secondary, err)
 	}
