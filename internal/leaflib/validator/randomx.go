@@ -19,6 +19,8 @@ const rxHashMaxAttempts = 3
 
 var rxHashRetryDelays = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}
 
+var errEmptyHashResponse = errors.New("randomx-service returned an empty hash")
+
 // RandomXValidator: HONEST STATUS — READ THIS BEFORE RELYING ON IT.
 //
 // RandomX is a genuinely hard, memory-hard PoW algorithm (Monero's
@@ -147,6 +149,12 @@ func (v *RandomXValidator) hashWithRetry(ctx context.Context, blob, seed []byte)
 			return nil, err
 		}
 		actual, err := v.verifier.Hash(blob, seed)
+		// RXVerifier can return no bytes and no error for an empty body
+		// or an unrecognized HTTP status. Retry as a service failure so
+		// neither validation entry point counts it against the miner.
+		if err == nil && len(actual) == 0 {
+			err = errEmptyHashResponse
+		}
 		if err == nil {
 			return actual, nil
 		}
