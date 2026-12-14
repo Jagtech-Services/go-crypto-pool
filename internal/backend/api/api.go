@@ -589,6 +589,10 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // #17.
 const maxMinerStringLen = 256
 
+// Keep reported heights within the range used for ingestion. In particular,
+// computing the upper end of a share's height partition must fit in int64.
+const maxIngestHeight int64 = 1 << 32
+
 // errEmptyBlockHash is validateBlock's sentinel for the specific
 // "hash is required" rejection reason -- kept distinct from a plain
 // errors.New so handleBlock can recognize it via errors.Is and bump
@@ -604,11 +608,8 @@ const maxMinerStringLen = 256
 // for this change.
 var errEmptyBlockHash = errors.New("block: hash is required")
 
-// validateShare checks the fields that genuinely matter for a share to
-// be actionable: an explicit (non-unspecified) algo, a non-empty
-// payment address, and a non-negative block height. Deliberately not
-// exhaustive — this is not a full schema validator, just enough to
-// reject obviously-broken submissions before they hit the DB.
+// validateShare checks identity and accounting inputs before storage.
+// Proof verification remains the leaf's responsibility.
 func validateShare(s *poolpb.Share) error {
 	if s.GetAlgo() == poolpb.Algo_ALGO_UNSPECIFIED {
 		return errors.New("share: algo is required")
@@ -634,11 +635,24 @@ func validateShare(s *poolpb.Share) error {
 	if s.GetBlockHeight() < 0 {
 		return errors.New("share: block_height must be non-negative")
 	}
+	if s.GetBlockHeight() > maxIngestHeight {
+		return fmt.Errorf("share: block_height exceeds %d", maxIngestHeight)
+	}
+	// The leaf sends its assigned difficulty as block_diff. Allow lower
+	// credit, but never more than the work submitted at that difficulty.
+	if s.GetShares() <= 0 {
+		return errors.New("share: shares must be positive")
+	}
+	if s.GetBlockDiff() <= 0 {
+		return errors.New("share: block_diff must be positive")
+	}
+	if s.GetShares() > s.GetBlockDiff() {
+		return errors.New("share: shares must not exceed block_diff")
+	}
 	return nil
 }
 
-// validateBlock mirrors validateShare's genuinely-required-fields
-// judgment call for Block.
+// A block report may omit the difficulty and share count.
 func validateBlock(b *poolpb.Block) error {
 	if b.GetAlgo() == poolpb.Algo_ALGO_UNSPECIFIED {
 		return errors.New("block: algo is required")
@@ -657,6 +671,12 @@ func validateBlock(b *poolpb.Block) error {
 	}
 	if b.GetHeight() < 0 {
 		return errors.New("block: height must be non-negative")
+	}
+	if b.GetHeight() > maxIngestHeight {
+		return fmt.Errorf("block: height exceeds %d", maxIngestHeight)
+	}
+	if b.GetDifficulty() < 0 {
+		return errors.New("block: difficulty must be non-negative")
 	}
 	return nil
 }
@@ -748,6 +768,8 @@ func blockToRecord(b *poolpb.Block) BlockRecord {
 	if b.MergeMineChain != nil {
 		mergeMineChain = b.MergeMineChain
 	}
+	// PendingBlocks selects valid, locked rows. Only the backend can
+	// transition them after checking the chain, regardless of wire flags.
 	return BlockRecord{
 		Algo:           algoString(b.GetAlgo()),
 		Network:        networkString(b.GetNetwork()),
@@ -757,8 +779,8 @@ func blockToRecord(b *poolpb.Block) BlockRecord {
 		Difficulty:     b.GetDifficulty(),
 		Shares:         b.GetShares(),
 		Timestamp:      b.GetTimestamp(),
-		Unlocked:       b.GetUnlocked(),
-		Valid:          b.GetValid(),
+		Unlocked:       false,
+		Valid:          true,
 		Value:          value,
 		PoolID:         b.GetPoolId(),
 		MergeMineChain: mergeMineChain,

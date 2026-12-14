@@ -3,8 +3,10 @@ package main
 
 import (
 	"flag"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +14,36 @@ import (
 	legacypb "github.com/Jagtech-Services/go-crypto-pool/internal/legacyproto"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
+
+func TestResolvePortsRejectsZeroStartingDifficulty(t *testing.T) {
+	for _, raw := range []string{"", "  ", ":4444:0", ":4444:1,:4445:0:second:tls"} {
+		// The vardiff floor applies after the initial job has been issued.
+		cfg := config{listenAddress: ":4444", portsRaw: raw, minDifficulty: 100}
+		if ports, err := resolvePorts(cfg); err == nil || len(ports) != 0 {
+			t.Errorf("ports=%q accepted zero starting difficulty: %+v, %v", raw, ports, err)
+		}
+	}
+}
+
+func TestResolvePortsPreservesPositiveStartingDifficulty(t *testing.T) {
+	for _, diff := range []uint64{1, 10000, math.MaxInt64, math.MaxInt64 + 1, math.MaxUint64} {
+		for _, cfg := range []config{
+			{listenAddress: ":4444", startingDifficulty: diff},
+			// Explicit tiers replace the implicit tier, even when its
+			// unused starting difficulty is zero.
+			{portsRaw: ":4444:" + strconv.FormatUint(diff, 10) + ":tls"},
+		} {
+			ports, err := resolvePorts(cfg)
+			if err != nil || len(ports) != 1 || ports[0].Difficulty != diff {
+				t.Fatalf("difficulty=%d ports=%q got %+v, %v", diff, cfg.portsRaw, ports, err)
+			}
+			// Direct forwards the same saturated weight in shares and block_diff.
+			if weight := leaflib.SafeInt64(ports[0].Difficulty); weight != int64(min(diff, math.MaxInt64)) {
+				t.Errorf("difficulty=%d, wire weight=%d", diff, weight)
+			}
+		}
+	}
+}
 
 // TestPoolTypeFromString confirms the real LEAF_DIRECT_POOL_TYPE parse
 // convention: exactly the 4 real poolpb.PoolType values are accepted
