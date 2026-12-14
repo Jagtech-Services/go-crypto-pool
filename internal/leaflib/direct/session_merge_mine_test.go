@@ -21,6 +21,7 @@ import (
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/validator"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 // mergeMineMockDaemon is moneroDirectMockDaemon's sibling, extended
@@ -36,8 +37,9 @@ import (
 // standalone "Tari-only" case cannot be produced through this
 // end-to-end harness without changing that gating).
 type mergeMineMockDaemon struct {
-	height     uint64
-	difficulty uint64
+	height        uint64
+	difficulty    uint64
+	omitPrimaryID bool
 
 	submitCalls atomic.Int64
 	headerCalls atomic.Int64
@@ -108,7 +110,11 @@ func (d *mergeMineMockDaemon) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			if auxJS != "" {
-				fmt.Fprintf(w, `{"id":"0","jsonrpc":"2.0","result":{"status":"OK","untrusted":false,"block_id":%q,"_aux":{"chains":%s}}}`, moneroDirectDefaultBlockID, auxJS)
+				blockID := moneroDirectDefaultBlockID
+				if d.omitPrimaryID {
+					blockID = ""
+				}
+				fmt.Fprintf(w, `{"id":"0","jsonrpc":"2.0","result":{"status":"OK","untrusted":false,"block_id":%q,"_aux":{"chains":%s}}}`, blockID, auxJS)
 				return
 			}
 			fmt.Fprintf(w, `{"id":"0","jsonrpc":"2.0","result":{"status":"OK","untrusted":false,"block_id":%q}}`, moneroDirectDefaultBlockID)
@@ -125,11 +131,19 @@ func (d *mergeMineMockDaemon) handler(t *testing.T) http.HandlerFunc {
 	}
 }
 
+// Snapshot what the async worker received so a later mutation of the
+// original share cannot make an incomplete submission look correct.
+type mergeMineTransport struct{ *fakeShareTransport }
+
+func (tr mergeMineTransport) SubmitShare(ctx context.Context, share *poolpb.Share) error {
+	return tr.fakeShareTransport.SubmitShare(ctx, proto.CloneOf(share))
+}
+
 // newMergeMineHarness mirrors newDirectRXMBlockFindHarness exactly,
 // with one addition: ServerConfig.MergeMineChains is populated
 // (TARI:xtr), exactly mirroring a real -coin=monero
 // -merge-mine-chains=TARI:xtr deployment.
-func newMergeMineHarness(t *testing.T, srv *httptest.Server, staticDiff uint64) *directTestHarness {
+func newMergeMineHarness(t *testing.T, srv *httptest.Server, staticDiff uint64, extra ...MergeMineChainConfig) *directTestHarness {
 	t.Helper()
 	node := solo.NewMoneroNodeClient(srv.URL)
 
@@ -152,12 +166,12 @@ func newMergeMineHarness(t *testing.T, srv *httptest.Server, staticDiff uint64) 
 		Node:              node,
 		Validators:        registry,
 		Network:           poolpb.Network_NETWORK_TESTNET,
-		Transport:         tr,
+		Transport:         mergeMineTransport{tr},
 		Algo:              poolpb.Algo_ALGO_RXM,
 		PoolType:          poolpb.PoolType_POOL_TYPE_SOLO,
 		PoolID:            42,
 		MonerodURL:        srv.URL,
-		MergeMineChains:   []MergeMineChainConfig{{Name: "TARI", AuxChainID: "xtr"}},
+		MergeMineChains:   append(extra, MergeMineChainConfig{Name: "TARI", AuxChainID: "xtr"}),
 	})
 
 	serverConn, clientConn := net.Pipe()
@@ -173,11 +187,12 @@ func newMergeMineHarness(t *testing.T, srv *httptest.Server, staticDiff uint64) 
 	t.Cleanup(func() {
 		cancel()
 		_ = clientConn.Close()
+		server.Shutdown()
 	})
 	return h
 }
 
-func submitRXMBlockFind(t *testing.T, h *directTestHarness, reqID int) {
+func submitRXMResult(t *testing.T, h *directTestHarness, reqID int, result string) {
 	t.Helper()
 	sessionID, xn := directLoginRXM(t, h)
 	jobID := directCurrentJobIDForSession(t, h, xn)
@@ -185,9 +200,19 @@ func submitRXMBlockFind(t *testing.T, h *directTestHarness, reqID int) {
 		ID:     sessionID,
 		JobID:  jobID,
 		Nonce:  "01000000",
-		Result: moneroDirectClaimedTinyResult,
+		Result: result,
 	})})
-	h.recvShareResponse() // consumed for its side effect only -- callers assert on forwarded blocks, not on this response (a rejected submit_block legitimately produces a rejection response here too)
+	h.recvShareResponse()
+}
+
+func assertRXMShare(t *testing.T, h *directTestHarness, found bool, tariHash string) {
+	t.Helper()
+	waitForShareCount(t, h.transport, 1)
+	share := h.transport.shareAt(0)
+	if h.transport.shareCount() != 1 || share.GetFoundBlock() != found || share.GetTariBlockHash() != tariHash {
+		t.Fatalf("got %d shares, first found=%v tari_hash=%q, want one share found=%v tari_hash=%q",
+			h.transport.shareCount(), share.GetFoundBlock(), share.GetTariBlockHash(), found, tariHash)
+	}
 }
 
 // TestDirectRXM_MergeMine_MoneroOnly is the "one submission clears
@@ -201,7 +226,8 @@ func TestDirectRXM_MergeMine_MoneroOnly(t *testing.T) {
 	defer srv.Close()
 
 	h := newMergeMineHarness(t, srv, 1)
-	submitRXMBlockFind(t, h, 60)
+	submitRXMResult(t, h, 60, moneroDirectClaimedTinyResult)
+	assertRXMShare(t, h, true, "")
 
 	waitForBlockCount(t, h.transport, 1)
 	time.Sleep(100 * time.Millisecond) // give any (wrongly) extra forward a chance to land
@@ -231,15 +257,16 @@ func TestDirectRXM_MergeMine_MoneroOnly(t *testing.T) {
 // and one secondary leg (MergeMineChain="TARI", the _aux.chains
 // hash).
 func TestDirectRXM_MergeMine_Both(t *testing.T) {
-	const tariHash = "tarihashaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbcc"
+	tariHash := hex.EncodeToString(bytes.Repeat([]byte{0x7c}, 32))
 
 	daemon := &mergeMineMockDaemon{height: 500, difficulty: 1000}
-	daemon.setAuxChainData(fmt.Sprintf(`[{"id":"xtr","block_hash":"%s"}]`, tariHash))
+	daemon.setAuxChainData(fmt.Sprintf(`[{"id":"unknown","block_hash":"ignored"},{"id":"xtr","block_hash":"%s"}]`, tariHash))
 	srv := httptest.NewServer(daemon.handler(t))
 	defer srv.Close()
 
 	h := newMergeMineHarness(t, srv, 1)
-	submitRXMBlockFind(t, h, 61)
+	submitRXMResult(t, h, 61, moneroDirectClaimedTinyResult)
+	assertRXMShare(t, h, true, tariHash)
 
 	waitForBlockCount(t, h.transport, 2)
 	if got := h.transport.blockCount(); got != 2 {
@@ -276,6 +303,52 @@ func TestDirectRXM_MergeMine_Both(t *testing.T) {
 	}
 }
 
+// The abbreviated test template cannot recover a missing Monero ID.
+// The valid Tari report and its finder still have to agree on the hash.
+func TestDirectRXM_MergeMine_TariReportWithUnresolvedPrimary(t *testing.T) {
+	tariHash := hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	daemon := &mergeMineMockDaemon{height: 500, difficulty: 1000, omitPrimaryID: true}
+	daemon.setAuxChainData(fmt.Sprintf(`[{"id":"xtr","block_hash":"%s"}]`, tariHash))
+	srv := httptest.NewServer(daemon.handler(t))
+	defer srv.Close()
+
+	h := newMergeMineHarness(t, srv, 1)
+	submitRXMResult(t, h, 63, moneroDirectClaimedTinyResult)
+	assertRXMShare(t, h, true, tariHash)
+	waitForBlockCount(t, h.transport, 1)
+	b := h.transport.blockAt(0)
+	if h.transport.blockCount() != 1 || b.GetMergeMineChain() != "TARI" || b.GetHash() != tariHash {
+		t.Fatalf("want only the resolved Tari report, got %d blocks, first=%v", h.transport.blockCount(), b)
+	}
+}
+
+func TestDirectRXM_MergeMine_SharesWithoutTariFind(t *testing.T) {
+	for _, tt := range []struct {
+		name, aux, result string
+		blocks            int
+	}{
+		{"ordinary share", `[{"id":"xtr","block_hash":"unused"}]`, rxmDifficultyOneResultHex, 0},
+		{"malformed Tari hash", `[{"id":"xtr","block_hash":"invalid"}]`, moneroDirectClaimedTinyResult, 1},
+		{"missing hash", `[{"id":"xtr","block_hash":""}]`, moneroDirectClaimedTinyResult, 1},
+		{"different configured chain", `[{"id":"oc","block_hash":"other-hash"}]`, moneroDirectClaimedTinyResult, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			daemon := &mergeMineMockDaemon{height: 500, difficulty: 1000}
+			daemon.setAuxChainData(tt.aux)
+			srv := httptest.NewServer(daemon.handler(t))
+			defer srv.Close()
+
+			h := newMergeMineHarness(t, srv, 1, MergeMineChainConfig{Name: "OTHER", AuxChainID: "oc"})
+			submitRXMResult(t, h, 64, tt.result)
+			assertRXMShare(t, h, tt.blocks > 0, "")
+			waitForBlockCount(t, h.transport, tt.blocks)
+			if got := h.transport.blockCount(); got != tt.blocks {
+				t.Fatalf("got %d forwarded blocks, want %d", got, tt.blocks)
+			}
+		})
+	}
+}
+
 // TestDirectRXM_MergeMine_SubmitBlockErrorForwardsNothing covers the
 // documented, conservative behavior when submit_block itself errors
 // (e.g. the real, live-confirmed CT132 Tari-base-node-rejection bug,
@@ -295,7 +368,7 @@ func TestDirectRXM_MergeMine_SubmitBlockErrorForwardsNothing(t *testing.T) {
 	defer srv.Close()
 
 	h := newMergeMineHarness(t, srv, 1)
-	submitRXMBlockFind(t, h, 62)
+	submitRXMResult(t, h, 62, moneroDirectClaimedTinyResult)
 
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {

@@ -3,9 +3,10 @@ package direct
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
-	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/solo"
+	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/jobs"
 )
 
 // TestMatchMergeMineForwards_MoneroOnly covers the "one submission
@@ -15,7 +16,7 @@ import (
 // merge-mine chains are configured.
 func TestMatchMergeMineForwards_MoneroOnly(t *testing.T) {
 	configured := []MergeMineChainConfig{{Name: "TARI", AuxChainID: "xtr"}}
-	var auxChains []solo.AuxChainResult // Tari's target was not cleared -- proxy reports nothing
+	var auxChains []jobs.AuxChainResult // Tari's target was not cleared -- proxy reports nothing
 
 	got := matchMergeMineForwards(configured, auxChains)
 	if len(got) != 0 {
@@ -42,10 +43,10 @@ func TestMatchMergeMineForwards_MoneroOnly(t *testing.T) {
 // on remaining true if that gate is ever revisited.
 func TestMatchMergeMineForwards_MergeMinedChainOnly(t *testing.T) {
 	configured := []MergeMineChainConfig{{Name: "TARI", AuxChainID: "xtr"}}
-	auxChains := []solo.AuxChainResult{{ChainID: "xtr", Hash: "aa11bb22"}}
+	auxChains := []jobs.AuxChainResult{{ChainID: "xtr", Hash: strings.Repeat("aa11bb22", 8)}}
 
 	got := matchMergeMineForwards(configured, auxChains)
-	want := []mergeMineBlockForward{{chainName: "TARI", hashHex: "aa11bb22"}}
+	want := []mergeMineBlockForward{{chainName: "TARI", hashHex: strings.Repeat("aa11bb22", 8)}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("merge-mined-chain-only find: got %+v, want %+v", got, want)
 	}
@@ -58,14 +59,14 @@ func TestMatchMergeMineForwards_MergeMinedChainOnly(t *testing.T) {
 // handleSubmit).
 func TestMatchMergeMineForwards_Both(t *testing.T) {
 	configured := []MergeMineChainConfig{{Name: "TARI", AuxChainID: "xtr"}}
-	auxChains := []solo.AuxChainResult{{ChainID: "xtr", Hash: "deadbeef"}}
+	auxChains := []jobs.AuxChainResult{{ChainID: "xtr", Hash: strings.Repeat("deadbeef", 8)}}
 
 	got := matchMergeMineForwards(configured, auxChains)
 	if len(got) != 1 {
 		t.Fatalf("both-cleared find: got %d merge-mine forwards, want exactly 1: %+v", len(got), got)
 	}
-	if got[0].chainName != "TARI" || got[0].hashHex != "deadbeef" {
-		t.Fatalf("both-cleared find: got %+v, want chainName=TARI hashHex=deadbeef", got[0])
+	if got[0].chainName != "TARI" || got[0].hashHex != strings.Repeat("deadbeef", 8) {
+		t.Fatalf("both-cleared find: got %+v, want chainName=TARI the full Tari hash", got[0])
 	}
 }
 
@@ -76,7 +77,7 @@ func TestMatchMergeMineForwards_Both(t *testing.T) {
 // return nothing, no matter what the proxy's response carried --
 // this is the "unconfigured = feature entirely off" contract.
 func TestMatchMergeMineForwards_NoChainsConfigured(t *testing.T) {
-	auxChains := []solo.AuxChainResult{{ChainID: "xtr", Hash: "deadbeef"}}
+	auxChains := []jobs.AuxChainResult{{ChainID: "xtr", Hash: strings.Repeat("deadbeef", 8)}}
 	got := matchMergeMineForwards(nil, auxChains)
 	if len(got) != 0 {
 		t.Fatalf("no chains configured: got %d merge-mine forwards, want 0: %+v", len(got), got)
@@ -91,7 +92,7 @@ func TestMatchMergeMineForwards_NoChainsConfigured(t *testing.T) {
 // convention for its unresolved-hash case.
 func TestMatchMergeMineForwards_EmptyHashNeverForwarded(t *testing.T) {
 	configured := []MergeMineChainConfig{{Name: "TARI", AuxChainID: "xtr"}}
-	auxChains := []solo.AuxChainResult{{ChainID: "xtr", Hash: ""}}
+	auxChains := []jobs.AuxChainResult{{ChainID: "xtr", Hash: ""}}
 	got := matchMergeMineForwards(configured, auxChains)
 	if len(got) != 0 {
 		t.Fatalf("empty-hash aux entry: got %d merge-mine forwards, want 0: %+v", len(got), got)
@@ -107,12 +108,12 @@ func TestMatchMergeMineForwards_MultipleConfiguredChains(t *testing.T) {
 		{Name: "TARI", AuxChainID: "xtr"},
 		{Name: "OTHERCHAIN", AuxChainID: "oc"},
 	}
-	auxChains := []solo.AuxChainResult{
-		{ChainID: "xtr", Hash: "tarihash"},
+	auxChains := []jobs.AuxChainResult{
+		{ChainID: "xtr", Hash: strings.Repeat("ae", 32)},
 		// "oc" not present -- OTHERCHAIN did not clear its target.
 	}
 	got := matchMergeMineForwards(configured, auxChains)
-	want := []mergeMineBlockForward{{chainName: "TARI", hashHex: "tarihash"}}
+	want := []mergeMineBlockForward{{chainName: "TARI", hashHex: strings.Repeat("ae", 32)}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("multi-chain config: got %+v, want %+v", got, want)
 	}

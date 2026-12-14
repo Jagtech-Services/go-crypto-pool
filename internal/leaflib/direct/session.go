@@ -571,6 +571,16 @@ func (s *Session) handleSubmit(req stratum.Request) {
 		s.HashesAccumulated.Add(job.StaticDifficulty)
 
 		share.FoundBlock = true
+		// Bind the finder to the same Tari hash as the block report before
+		// either is queued. The two forwards may arrive in any order.
+		if job.Algo == poolpb.Algo_ALGO_RXM {
+			for _, mm := range mergeMineForwards {
+				if mm.chainName == "TARI" {
+					share.TariBlockHash = mm.hashHex
+					break
+				}
+			}
+		}
 		if ok := s.server.forwardPool.TrySubmit(func() { s.forwardShare(share) }); !ok {
 			s.server.logger.Printf("direct: forward pool saturated or unavailable, dropping share forward to backend for session %s", s.SessionID)
 		}
@@ -647,6 +657,11 @@ func matchMergeMineForwards(configured []MergeMineChainConfig, auxChains []jobs.
 	for _, mc := range configured {
 		for _, aux := range auxChains {
 			if aux.ChainID == mc.AuxChainID && aux.Hash != "" {
+				// Never turn a malformed auxiliary response into a rejected
+				// primary share. Other chains own their hash formats.
+				if mc.Name == "TARI" && !poolpb.ValidTariBlockHash(aux.Hash) {
+					continue
+				}
 				out = append(out, mergeMineBlockForward{chainName: mc.Name, hashHex: aux.Hash})
 				break
 			}
