@@ -89,15 +89,15 @@ func (a tariWalletRPCAdapter) GetTransactionInfo(ctx context.Context, transactio
 // package's doc comment (wallet.go) already draws for Monero.
 type TariWalletGRPC struct {
 	rpc tariWalletRPC
+	// Keep coinbase verification independent of the transfer and balance API.
+	getTransactionsInBlock func(context.Context, uint64) ([]*tari_generated.TransactionInfo, error)
 	// feePerGram is the default fee_per_gram used for a Transfer
 	// call whose TransferRequest.Priority is zero. See Transfer's
 	// doc comment on Priority reinterpretation.
 	feePerGram uint64
 	// readTimeout bounds the READ-ONLY wallet GRPC calls this type
-	// makes (GetBalance, and the GetTransactionInfo fee lookup
-	// inside Transfer). See WithTariReadTimeout for why it
-	// deliberately does NOT bound the fund-moving Transfer call
-	// itself. Zero means unbounded (the pre-existing behavior).
+	// makes. Zero leaves balance and fee lookups unbounded and uses
+	// DefaultTimeout for ConfirmCoinbase. See WithTariReadTimeout.
 	readTimeout time.Duration
 }
 
@@ -119,12 +119,12 @@ func WithFeePerGram(feePerGram uint64) TariOption {
 }
 
 // WithTariReadTimeout bounds how long this client waits on the
-// READ-ONLY Tari wallet GRPC calls it makes: GetBalance, and the
-// GetTransactionInfo fee/amount lookup Transfer falls back to. It is
+// READ-ONLY Tari wallet GRPC calls it makes (GetBalance, ConfirmCoinbase
+// and the GetTransactionInfo fee/amount lookup Transfer falls back to). It is
 // the Tari-side counterpart of Monero's WithTimeout, wired from the
 // same cmd/backend knob (GCPOOL_WALLET_RPC_TIMEOUT /
-// -wallet-rpc-timeout). A non-positive d is ignored (unbounded, the
-// pre-existing behavior).
+// -wallet-rpc-timeout). A non-positive d is ignored. ConfirmCoinbase
+// always applies a deadline and defaults to DefaultTimeout.
 //
 // WHY THIS DOES NOT BOUND Transfer — deliberate, not an oversight:
 // go-tari-lib/v3/walletGRPC's (*Client).SendTransactions DOES accept
@@ -134,9 +134,9 @@ func WithFeePerGram(feePerGram uint64) TariOption {
 // shutdown) can genuinely cancel the in-flight RPC at the transport
 // level. What this package still deliberately does NOT do is layer
 // readTimeout (this artificial, package-local deadline) on top of
-// that real ctx for Transfer specifically: readTimeout's only
-// enforcement mechanism (see callWithReadTimeout) is running the call
-// in a goroutine and giving up on READING its result after a timer —
+// that real ctx for Transfer specifically. The read helper
+// (see callWithReadTimeout) runs the call in a goroutine and gives
+// up on READING its result after a timer —
 // it does not itself cancel anything, it just stops waiting. For a
 // read-only lookup that costs nothing (abandoning a GetBalance read
 // has no side effect). For Transfer, the SAME abandon-after-timer
@@ -190,7 +190,12 @@ func NewTariWalletGRPC(address string, opts ...TariOption) (*TariWalletGRPC, err
 	if err != nil {
 		return nil, fmt.Errorf("wallet: tari: NewTariWalletGRPC: dialing %s: %w", address, err)
 	}
-	return &TariWalletGRPC{rpc: tariWalletRPCAdapter{client: client}, feePerGram: o.feePerGram, readTimeout: o.readTimeout}, nil
+	return &TariWalletGRPC{
+		rpc:                    tariWalletRPCAdapter{client: client},
+		getTransactionsInBlock: client.GetTransactionsInBlock,
+		feePerGram:             o.feePerGram,
+		readTimeout:            o.readTimeout,
+	}, nil
 }
 
 // newTariWalletGRPCWithRPC is the test seam: constructs a
@@ -245,6 +250,78 @@ func callWithReadTimeout[T any](ctx context.Context, timeout time.Duration, what
 	case <-ctx.Done():
 		return zero, fmt.Errorf("wallet: tari: %s: %w", what, ctx.Err())
 	}
+}
+
+// ConfirmCoinbase checks that this wallet received the canonical block's
+// full reward including fees. Locked coinbases can prove receipt before
+// they are spendable. Missing or unconfirmed evidence returns false, nil.
+func (w *TariWalletGRPC) ConfirmCoinbase(ctx context.Context, height, reward int64, canonicalOutputs [][]byte) (bool, error) {
+	if w == nil || w.getTransactionsInBlock == nil {
+		return false, fmt.Errorf("wallet: tari: coinbase lookup unavailable")
+	}
+	// Height zero would ask the wallet for its entire transaction history.
+	if height <= 0 || reward <= 0 || len(canonicalOutputs) == 0 {
+		return false, fmt.Errorf("wallet: tari: coinbase requires positive height, reward and canonical outputs")
+	}
+	const commitmentSize = 32
+	canonical := make(map[[commitmentSize]byte]struct{}, len(canonicalOutputs))
+	for _, output := range canonicalOutputs {
+		if len(output) != commitmentSize {
+			return false, fmt.Errorf("wallet: tari: invalid canonical commitment length %d", len(output))
+		}
+		key := [commitmentSize]byte(output)
+		if _, seen := canonical[key]; seen || key == [commitmentSize]byte{} {
+			return false, fmt.Errorf("wallet: tari: duplicate or empty canonical commitment")
+		}
+		canonical[key] = struct{}{}
+	}
+
+	timeout := w.readTimeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Pass the deadline to gRPC and bound our wait even if the client stalls.
+	txs, err := callWithReadTimeout(ctx, 0, "GetTransactionsInBlock", func() ([]*tari_generated.TransactionInfo, error) {
+		return w.getTransactionsInBlock(ctx, uint64(height))
+	})
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if err != nil {
+		return false, fmt.Errorf("wallet: tari: coinbase lookup at height %d: %w", height, err)
+	}
+
+	matched := false
+	for _, tx := range txs {
+		if tx == nil || tx.IsCancelled || tx.RejectedReason != "" ||
+			tx.Direction != tari_generated.TransactionDirection_TRANSACTION_DIRECTION_INBOUND ||
+			tx.MinedInBlockHeight != uint64(height) || tx.Amount != uint64(reward) {
+			continue
+		}
+		if tx.Status != tari_generated.TransactionStatus_TRANSACTION_STATUS_COINBASE_CONFIRMED &&
+			tx.Status != tari_generated.TransactionStatus_TRANSACTION_STATUS_COINBASE_CONFIRMED_LOCKED {
+			continue
+		}
+		for _, output := range tx.OutputCommitments {
+			if len(output) != commitmentSize {
+				continue
+			}
+			if _, ok := canonical[[commitmentSize]byte(output)]; !ok {
+				continue
+			}
+			// The wallet reports a transaction total, with no per-output amounts.
+			if matched || len(tx.OutputCommitments) != 1 {
+				return false, fmt.Errorf("wallet: tari: ambiguous coinbase at height %d", height)
+			}
+			matched = true
+		}
+	}
+	return matched, nil
 }
 
 // Transfer implements WalletClient via a real Tari wallet GRPC
