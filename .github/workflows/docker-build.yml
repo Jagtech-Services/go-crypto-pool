@@ -1,6 +1,7 @@
 name: docker-build
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -14,10 +15,37 @@ permissions:
 jobs:
   test:
     name: Build, vet, fmt, test
+    # Ignore attempts to dispatch against a branch or unrelated tag.
+    if: >-
+      github.event_name == 'push' ||
+      (github.ref_type == 'tag' &&
+       (startsWith(github.ref_name, 'v') || startsWith(github.ref_name, 'go-crypto-pool-v')) &&
+       !contains(github.ref_name, '/'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
+      - name: Verify the version tag before publishing
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^(go-crypto-pool-)?v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Expected a version tag" >&2
+            exit 1
+          fi
+          # A tag push can precede release creation. A dispatch follows
+          # creation and must never move latest back to an older release.
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            latest="$(gh release view --json tagName --jq .tagName)"
+            if [[ "$GITHUB_REF_NAME" != "$latest" ]]; then
+              echo "Only the latest published release can be dispatched" >&2
+              exit 1
+            fi
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -82,6 +110,16 @@ jobs:
             echo "push=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Re-running a failed matrix job skips the successful test job.
+      - name: Verify the release again on a retry
+        if: github.event_name == 'workflow_dispatch' && github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          latest="$(gh release view --json tagName --jq .tagName)"
+          test "$GITHUB_REF_NAME" = "$latest"
+
       - name: Log in to GHCR
         if: steps.push-gate.outputs.push == 'true'
         uses: docker/login-action@v3
@@ -94,7 +132,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/snipa22/go-crypto-pool-${{ matrix.binary }}
+          images: ghcr.io/${{ github.repository }}-${{ matrix.binary }}
           tags: |
             type=sha
             type=ref,event=tag
@@ -244,7 +282,7 @@ jobs:
         id: archive
         run: |
           set -euo pipefail
-          version="${{ github.ref_name }}"
+          version="$GITHUB_REF_NAME"
           stage_dir="leaf-proxy-${version}-${{ matrix.os }}-${{ matrix.arch }}"
           archive="${stage_dir}.tar.gz"
           mkdir -p "$stage_dir"

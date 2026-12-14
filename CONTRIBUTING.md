@@ -22,6 +22,29 @@ This project is developed with significant AI agent assistance (OpenCode, Claude
 
 New code needs test coverage. Every package added in this pass should have at least a placeholder test file wired up, even if trivial, so the CI test step has something real to run against as the codebase grows.
 
+## Releases
+
+On pushes to `main`, release-please uses the repository's built-in
+`GITHUB_TOKEN`. Allow GitHub Actions to create pull requests. The release
+job needs write access to contents and pull requests. Two separate jobs
+use Actions write access to start CI on the generated PR branch and the
+Docker and archive workflow on a newly published tag. A successful
+dispatch only means GitHub accepted the request. Check the downstream
+runs before announcing a release.
+
+Main builds validate images without publishing. Direct version tag pushes
+can replace `latest` even for an older version. Use them only to publish
+a new version. Tags such as `v1.6.0` and `go-crypto-pool-v1.6.0` publish
+the four images under
+`ghcr.io/jagtech-services/go-crypto-pool-<binary>` and attach the
+leaf-proxy archives to the release. Update image consumers that still use
+the former owner. To retry a failed build on the current release, re-run
+the failed jobs in Actions. If the dispatch itself failed, use
+`gh workflow run docker-build.yml --ref <latest-release-tag>` from this
+checkout. This publishes images, including `latest`, and release assets.
+Manual dispatch requires a tag matching the latest published release
+and a workflow version that supports dispatch.
+
 ## License
 
 See `LICENSE` at repo root — MIT.
