@@ -282,9 +282,7 @@ func (mc *ManagedConnection) TryWrite(payload []byte) error {
 		return ErrConnectionClosed
 	}
 
-	// Copy payload for the same reason Write does: the writer goroutine
-	// consumes it strictly after this call returns, and here the caller
-	// is guaranteed to have moved on by then.
+	// The writer can outlive this call, so queue an immutable copy.
 	buf := make([]byte, len(payload))
 	copy(buf, payload)
 
@@ -293,6 +291,11 @@ func (mc *ManagedConnection) TryWrite(payload []byte) error {
 	// "fire and forget" and skip the result handoff entirely.
 	select {
 	case mc.writeCh <- writeRequest{payload: buf}:
+		// Teardown may have drained the queue since the fast-path check.
+		// A send into that space cannot be counted as an accepted push.
+		if mc.ctx.Err() != nil {
+			return ErrConnectionClosed
+		}
 		return nil
 	default:
 	}

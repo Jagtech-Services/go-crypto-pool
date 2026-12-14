@@ -2,6 +2,7 @@
 package leaflib
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -132,6 +133,31 @@ func TestManagedWriteDuringClose(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// cancelAtPushCheck simulates teardown just after the fast path has read a
+// live context. A drained queue still has room even after the writer exits.
+type cancelAtPushCheck struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelAtPushCheck) Err() error {
+	err := c.Context.Err()
+	c.cancel()
+	return err
+}
+
+func TestTryWriteCancelledWhileEnqueuing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mc := &ManagedConnection{
+		ctx:     cancelAtPushCheck{ctx, cancel},
+		writeCh: make(chan writeRequest, 1),
+	}
+	if err := mc.TryWrite([]byte("job")); !errors.Is(err, ErrConnectionClosed) {
+		t.Fatalf("push during teardown returned %v, want ErrConnectionClosed", err)
 	}
 }
 
