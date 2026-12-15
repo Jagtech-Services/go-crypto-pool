@@ -1301,6 +1301,19 @@ func (a authRepositoryAdapter) SetForcePayout(ctx context.Context, algo, network
 	return err
 }
 
+func buildLegacyConfig(cfg config) legacyconfig.Config {
+	return legacyconfig.Config{
+		PPSFeePercent:          cfg.payoutPPSFeePercent,
+		PPLNSFeePercent:        cfg.payoutPPLNSFeePercent,
+		SoloFeePercent:         cfg.payoutSoloFeePercent,
+		DevDonationPercent:     cfg.payoutDonationPercent,
+		PoolDevDonationPercent: cfg.payoutDonationPercent,
+		MinWalletPayoutAtomic:  cfg.amountsFor("XMR").Minimum,
+		PayoutsByCurrency:      cfg.payoutAmounts,
+		MaturityDepth:          cfg.unlockerTariMaturity,
+	}
+}
+
 // legacyConfigRepositoryAdapter adapts *db.Repository (whose
 // LatestMotd operates on db.Motd) to legacyconfig.Repository (which
 // operates on legacyconfig.MotdRecord), mirroring
@@ -3239,15 +3252,7 @@ func run(cfg config) error {
 	// method on the same Handler constructed above, not a second
 	// query path) to serve GET /pool/ports without duplicating
 	// networkapi's ListPools query.
-	legacyConfigHandler := legacyconfig.NewHandler(legacyConfigRepositoryAdapter{repo: repo}, networkAPIHandler, legacyconfig.Config{
-		PPSFeePercent:          cfg.payoutPPSFeePercent,
-		SoloFeePercent:         cfg.payoutSoloFeePercent,
-		DevDonationPercent:     cfg.payoutDonationPercent,
-		PoolDevDonationPercent: cfg.payoutDonationPercent,
-		MinWalletPayoutAtomic:  cfg.amountsFor("XMR").Minimum,
-		PayoutsByCurrency:      cfg.payoutAmounts,
-		MaturityDepth:          cfg.unlockerTariMaturity,
-	})
+	legacyConfigHandler := legacyconfig.NewHandler(legacyConfigRepositoryAdapter{repo: repo}, networkAPIHandler, buildLegacyConfig(cfg))
 
 	var tariNode tari_generated.BaseNodeClient
 	if cfg.tariGRPCAddr != "" {

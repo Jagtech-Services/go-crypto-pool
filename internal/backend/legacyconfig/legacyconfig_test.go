@@ -60,6 +60,7 @@ func doGet(t *testing.T, mux *http.ServeMux, target string) *httptest.ResponseRe
 func TestHandleConfig(t *testing.T) {
 	cfg := Config{
 		PPSFeePercent:          1.5,
+		PPLNSFeePercent:        0.75,
 		SoloFeePercent:         2.5,
 		DevDonationPercent:     0.5,
 		PoolDevDonationPercent: 0.25,
@@ -76,8 +77,8 @@ func TestHandleConfig(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if resp.PPLNSFee != 0.6 {
-		t.Errorf("pplns_fee = %v, want hardcoded 0.6", resp.PPLNSFee)
+	if resp.PPLNSFee != 0.75 {
+		t.Errorf("pplns_fee = %v, want 0.75", resp.PPLNSFee)
 	}
 	if resp.PPSFee != 1.5 || resp.SoloFee != 2.5 {
 		t.Errorf("pps_fee/solo_fee = %v/%v, want 1.5/2.5", resp.PPSFee, resp.SoloFee)
