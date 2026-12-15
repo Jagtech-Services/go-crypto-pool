@@ -2000,14 +2000,6 @@ func buildPayoutCalculator(cfg config, repo *db.Repository, network poolpb.Netwo
 		return nil, false, err
 	}
 
-	if strings.TrimSpace(cfg.payoutTariFeeAddress) == "" && strings.TrimSpace(cfg.payoutMoneroFeeAddress) == "" && len(extraFee) == 0 {
-		return nil, false, nil
-	}
-
-	if err := validateDonationConfig(cfg, extraFee, extraDonation); err != nil {
-		return nil, false, err
-	}
-
 	pcfg := payout.Config{
 		TariFeeAddress:         cfg.payoutTariFeeAddress,
 		MoneroFeeAddress:       cfg.payoutMoneroFeeAddress,
@@ -2021,6 +2013,14 @@ func buildPayoutCalculator(cfg config, repo *db.Repository, network poolpb.Netwo
 		DonationPercent:        cfg.payoutDonationPercent,
 		PPLNSShareMulti:        cfg.payoutPPLNSShareMulti,
 		Metrics:                m,
+	}
+
+	if strings.TrimSpace(cfg.payoutTariFeeAddress) == "" && strings.TrimSpace(cfg.payoutMoneroFeeAddress) == "" && len(extraFee) == 0 {
+		return nil, false, pcfg.ValidateFeePercentages()
+	}
+
+	if err := validateDonationConfig(cfg, extraFee, extraDonation); err != nil {
+		return nil, false, err
 	}
 
 	if err := pcfg.Validate(); err != nil {
