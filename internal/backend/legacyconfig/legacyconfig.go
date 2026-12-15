@@ -73,15 +73,13 @@ type PoolPortsSource interface {
 // handleConfig (never fabricated non-zero data), per brief-auth.md's
 // explicit instruction.
 type Config struct {
-	// PPSFeePercent/SoloFeePercent mirror
-	// GCPOOL_PAYOUT_PPS_FEE_PERCENT/GCPOOL_PAYOUT_SOLO_FEE_PERCENT --
-	// real values.
-	PPSFeePercent  float64
-	SoloFeePercent float64
+	// Effective operator fee percentages by pool type.
+	PPSFeePercent   float64
+	PPLNSFeePercent float64
+	SoloFeePercent  float64
 
-	// DevDonationPercent/PoolDevDonationPercent mirror
-	// GCPOOL_PAYOUT_DEV_DONATION_PERCENT/
-	// GCPOOL_PAYOUT_POOL_DEV_DONATION_PERCENT -- real values.
+	// The backend maps GCPOOL_PAYOUT_DONATION_PERCENT to both legacy
+	// fields. They represent the same split of the operator fee.
 	DevDonationPercent     float64
 	PoolDevDonationPercent float64
 
@@ -147,17 +145,9 @@ func writeJSONErr(w http.ResponseWriter, status int, msg string) {
 // configResponse is the JSON shape GET /config returns -- field
 // names/casing mirror legacy's exact keys (see brief-auth.md).
 type configResponse struct {
-	// PPLNSFee is hardcoded to 0.6, matching legacy's own hardcoded
-	// value exactly -- this backend has no GCPOOL_PAYOUT_PPLNS_FEE_*
-	// env var equivalent (only PPS/Solo have one; see
-	// cmd/backend/main.go), so this is a literal port of legacy's
-	// constant, not a placeholder standing in for missing data.
 	PPLNSFee float64 `json:"pplns_fee"`
-
-	// PPSFee/SoloFee: real values (see Config.PPSFeePercent/
-	// Config.SoloFeePercent).
-	PPSFee  float64 `json:"pps_fee"`
-	SoloFee float64 `json:"solo_fee"`
+	PPSFee   float64 `json:"pps_fee"`
+	SoloFee  float64 `json:"solo_fee"`
 
 	// BTCFee: PLACEHOLDER. This backend has no Bitcoin-side fee
 	// concept/env var at all.
@@ -195,7 +185,7 @@ type configResponse struct {
 
 func (h *Handler) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, configResponse{
-		PPLNSFee:          0.6,
+		PPLNSFee:          h.cfg.PPLNSFeePercent,
 		PPSFee:            h.cfg.PPSFeePercent,
 		SoloFee:           h.cfg.SoloFeePercent,
 		BTCFee:            0,

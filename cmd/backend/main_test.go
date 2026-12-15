@@ -1,13 +1,17 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-crypto-pool/internal/backend/legacyconfig"
 	poolpb "github.com/Jagtech-Services/go-crypto-pool/internal/proto"
 )
 
@@ -439,6 +443,51 @@ func runPrecedenceCase(t *testing.T, tc precedenceCase) {
 		t.Fatalf("loadConfig() returned unexpected error: %v", err)
 	}
 	tc.check(t, cfg)
+}
+
+func TestLegacyConfigPPLNSFee(t *testing.T) {
+	t.Setenv("BACKEND_CONFIG_FILE", "")
+	const file = "payout_pplns_fee_percent = 1.25"
+	for _, tc := range []struct {
+		name, toml, env string
+		args            []string
+		want            float64
+	}{
+		{name: "default", want: 0},
+		{name: "file", toml: file, want: 1.25},
+		{name: "env", toml: file, env: "2.5", want: 2.5},
+		{name: "flag", toml: file, env: "2.5", args: []string{"-payout-pplns-fee-percent=3.75"}, want: 3.75},
+		{name: "env zero", toml: file, env: "0", want: 0},
+		{name: "flag zero", toml: file, env: "2.5", args: []string{"-payout-pplns-fee-percent=0"}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runPrecedenceCase(t, precedenceCase{
+				toml: tc.toml,
+				env:  map[string]string{"GCPOOL_PAYOUT_PPLNS_FEE_PERCENT": tc.env},
+				args: tc.args,
+				check: func(t *testing.T, cfg config) {
+					mux := legacyconfig.NewHandler(nil, nil, buildLegacyConfig(cfg)).Mux()
+					rr := httptest.NewRecorder()
+					mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/config", nil))
+					if rr.Code != http.StatusOK {
+						t.Fatalf("GET /config returned %d", rr.Code)
+					}
+					var resp struct {
+						PPLNSFee *float64 `json:"pplns_fee"`
+					}
+					if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+						t.Fatal(err)
+					}
+					if resp.PPLNSFee == nil {
+						t.Fatal("GET /config must return a numeric pplns_fee, including zero")
+					}
+					if *resp.PPLNSFee != tc.want {
+						t.Errorf("pplns_fee = %v, want %v", *resp.PPLNSFee, tc.want)
+					}
+				},
+			})
+		})
+	}
 }
 
 // TestLoadConfigPrecedence proves the real flag > env > config-file >

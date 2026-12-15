@@ -327,6 +327,18 @@ func (c *Calculator) PrimaryEnabled(algo string) bool {
 // Validate rejects settings that would produce non-finite or negative
 // credits. The command validates at startup, before polling any blocks.
 func (cfg Config) Validate() error {
+	if err := cfg.ValidateFeePercentages(); err != nil {
+		return err
+	}
+	if !(cfg.PPLNSShareMulti > 0) || math.IsInf(cfg.PPLNSShareMulti, 0) {
+		return fmt.Errorf("payout: PPLNS share multiplier must be finite and positive")
+	}
+	return nil
+}
+
+// ValidateFeePercentages checks the rates exposed by the API even when
+// no payout address is configured and the calculator is disabled.
+func (cfg Config) ValidateFeePercentages() error {
 	for _, item := range []struct {
 		name    string
 		percent float64
@@ -337,9 +349,6 @@ func (cfg Config) Validate() error {
 		if !(item.percent >= 0 && item.percent <= 100) {
 			return fmt.Errorf("payout: %s percentage must be between 0 and 100", item.name)
 		}
-	}
-	if !(cfg.PPLNSShareMulti > 0) || math.IsInf(cfg.PPLNSShareMulti, 0) {
-		return fmt.Errorf("payout: PPLNS share multiplier must be finite and positive")
 	}
 	return nil
 }

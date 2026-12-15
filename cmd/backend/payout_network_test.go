@@ -94,3 +94,27 @@ func TestBuildPayoutCalculatorRejectsInvalidRates(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledPayoutsValidateReportedFees(t *testing.T) {
+	// No addresses means no calculator, but /config and /pool/stats
+	// still expose these percentages. The unused window can stay unset.
+	for _, tc := range []struct {
+		name    string
+		cfg     config
+		wantErr bool
+	}{
+		{"default", config{}, false},
+		{"bounds", config{payoutPPLNSFeePercent: 100, payoutDonationPercent: 0}, false},
+		{"PPS", config{payoutPPSFeePercent: math.NaN()}, true},
+		{"PPLNS", config{payoutPPLNSFeePercent: math.Inf(1)}, true},
+		{"solo", config{payoutSoloFeePercent: -1}, true},
+		{"donation", config{payoutDonationPercent: 101}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calc, enabled, err := buildPayoutCalculator(tc.cfg, nil, poolpb.Network_NETWORK_TESTNET, nil)
+			if calc != nil || enabled || (err != nil) != tc.wantErr {
+				t.Fatalf("calculator present=%t enabled=%t err=%v, want disabled and error=%t", calc != nil, enabled, err, tc.wantErr)
+			}
+		})
+	}
+}

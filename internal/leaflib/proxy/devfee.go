@@ -60,19 +60,11 @@ import (
 // SubmitShare-forwarding call site) is where this decision has to be
 // made for this leaf's own job/template-pairing architecture.
 
-// devFeeLogin/devFeePass are intentionally hardcoded, not
-// operator-configurable via flag/env/TOML -- matches the legacy
-// xmr-node-proxy reference's own baked-in devPool address (lib/
-// xmr.js's `devPool.username`/`devPool.password` object literal,
-// cited above) being fixed in source, not read from config.json.
-// Only -dev-fee-percent/LEAF_PROXY_DEV_FEE_PERCENT is
-// operator-tunable (0, the default, disables the mechanism entirely
-// -- see JobManager.EnableDevFee's doc comment).
-//
-// devFeeLogin is a real Monero mainnet address, hardcoded to the
-// SupportXMR pool (pool.supportxmr.com) as the exclusive upstream
-// target for leaf-proxy, and intentionally not operator-configurable
-// per the design above.
+// The developer login is a fixed Monero mainnet address. Its connection
+// uses the primary upstream's configured host, port and TLS settings.
+// The percentage defaults to 1%. Set -dev-fee-percent,
+// LEAF_PROXY_DEV_FEE_PERCENT or dev_fee_percent in TOML to 0 to
+// disable the second connection entirely.
 const (
 	devFeeLogin = "8ArQjVSTeaKgNsh3ppXCcSB1CY2afxEk7EcGgYhneZmQ1iTt5Bbh5HDNsC2dfNFfraQ2ppwBGDmkajkNDfaBKfaVLLNFsff"
 	devFeePass  = "go-crypto-pool-dev-fee"
