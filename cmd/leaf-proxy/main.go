@@ -72,6 +72,7 @@ import (
 	"fmt"
 	"github.com/Jagtech-Services/go-crypto-pool/internal/leaflib/stratum"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -425,7 +426,7 @@ func loadConfig() (config, error) {
 	flag.BoolVar(&cfg.debug, "debug", envOrBool("LEAF_PROXY_DEBUG", false), "enable verbose [DEBUG]-tagged logging (downstream submit params, validation attempt/result, upstream forward attempts/responses, template lifecycle, connection lifecycle, vardiff retargets). OFF by default -- purely additive, never changes any existing log line. Env: LEAF_PROXY_DEBUG")
 	flag.IntVar(&cfg.logLevel, "log-level", envOrInt("LEAF_PROXY_LOG_LEVEL", logLevelUnset), "0=quiet (suppress routine per-connection noise, e.g. unparseable-message/oversized-login lines), 1=normal (today's existing un-leveled output -- the default), 2=verbose (folds -debug's output in too). Left unset, defaults to 1, UNLESS -debug=true is set with this flag left unset, in which case it behaves as 2 (so an existing -debug-only deployment keeps its current verbose behavior). An explicitly-set value here always wins over that fallback. Env: LEAF_PROXY_LOG_LEVEL")
 
-	flag.Float64Var(&cfg.devFeePercent, "dev-fee-percent", envOrFloat64("LEAF_PROXY_DEV_FEE_PERCENT", 1.0), "percentage (0-100) of job issuances/upstream-forwarded share traffic routed to a SECOND, independent upstream connection logged in under a hardcoded (not operator-configurable) dev-fee login -- see internal/leaflib/proxy/devfee.go's doc comment for the full mechanism. 0 disables the mechanism entirely: no second connection is ever dialed. Env: LEAF_PROXY_DEV_FEE_PERCENT")
+	flag.Float64Var(&cfg.devFeePercent, "dev-fee-percent", 1.0, "percentage of each 100-second window (0-100) during which new jobs use the fixed developer login on the configured upstream when available. Set 0 to disable the second connection. Env: LEAF_PROXY_DEV_FEE_PERCENT")
 
 	flag.StringVar(&cfg.metricsUsername, "metrics-username", envOr("LEAF_PROXY_METRICS_USERNAME", "proxy"), "HTTP Basic Auth username required on every metricsMux endpoint (/metrics, /, /api/miners, /api/miners/history) once -metrics-password is non-empty. Ignored entirely when -metrics-password is empty (the default -- no auth gate at all). Env: LEAF_PROXY_METRICS_USERNAME")
 	flag.StringVar(&cfg.metricsPassword, "metrics-password", envOr("LEAF_PROXY_METRICS_PASSWORD", ""), "HTTP Basic Auth password required on every metricsMux endpoint. Empty (the default) means NO auth gate at all -- every endpoint stays exactly as open as it is today, a complete no-op (Alex's \"should default to off\"). A non-empty value wraps every metricsMux handler in Basic Auth requiring -metrics-username/this password. Env: LEAF_PROXY_METRICS_PASSWORD")
@@ -433,9 +434,21 @@ func loadConfig() (config, error) {
 	flag.StringVar(&cfg.statsDBPath, "stats-db-path", envOr("LEAF_PROXY_STATS_DB_PATH", ""), "path to a local, pure-Go (modernc.org/sqlite, no cgo) SQLite file used for basic 24h miner-history tracking (see GET /api/miners/history and internal/leaflib/proxy/statsdb.go's doc comment). Empty (the default) disables the feature entirely -- matches this codebase's consistent \"empty path = feature off\" convention. Env: LEAF_PROXY_STATS_DB_PATH")
 	flag.DurationVar(&cfg.statsSampleInterval, "stats-sample-interval", envOrDuration("LEAF_PROXY_STATS_SAMPLE_INTERVAL", 5*time.Minute), "how often to snapshot every currently-connected session into -stats-db-path and prune rows older than 24h. Only consulted when -stats-db-path is non-empty. Env: LEAF_PROXY_STATS_SAMPLE_INTERVAL")
 
-	flag.Parse()
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		return cfg, err
+	}
 
-	if err := applyConfigFile(&cfg); err != nil {
+	// Resolve the CLI override first. A malformed environment value must
+	// never silently restore the 1% default over a file that disables it.
+	visited := cfgfile.VisitedFlags(flag.CommandLine)
+	if value := os.Getenv("LEAF_PROXY_DEV_FEE_PERCENT"); value != "" && !visited["dev-fee-percent"] {
+		percent, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return cfg, fmt.Errorf("LEAF_PROXY_DEV_FEE_PERCENT must be a number between 0 and 100, got %q", value)
+		}
+		cfg.devFeePercent = percent
+	}
+	if err := applyConfigFile(&cfg, visited); err != nil {
 		return cfg, err
 	}
 
@@ -491,16 +504,10 @@ func resolveLogLevel(cfg *config) error {
 	return nil
 }
 
-// validateDevFeePercent enforces -dev-fee-percent/
-// LEAF_PROXY_DEV_FEE_PERCENT's documented valid range (0-100
-// inclusive) -- fails fast at startup with a clear error rather than
-// silently clamping or accepting a nonsensical value: a negative
-// percentage or one above 100 has no sane interpretation for
-// internal/leaflib/proxy's devFeeSelector (a rolling-window fraction
-// outside [0, 100] is meaningless).
+// validateDevFeePercent checks the effective value from CLI, env or TOML.
 func validateDevFeePercent(percent float64) error {
-	if percent < 0 || percent > 100 {
-		return fmt.Errorf("leaf-proxy: -dev-fee-percent/LEAF_PROXY_DEV_FEE_PERCENT must be between 0 and 100 (inclusive), got %v", percent)
+	if math.IsNaN(percent) || percent < 0 || percent > 100 {
+		return fmt.Errorf("-dev-fee-percent/LEAF_PROXY_DEV_FEE_PERCENT/dev_fee_percent must be a finite number between 0 and 100 (inclusive), got %v", percent)
 	}
 	return nil
 }
@@ -571,12 +578,10 @@ type fileConfig struct {
 // applyConfigFile merges cfg.configFile (if set) into cfg, honoring
 // the flag > env > file > hardcoded-default precedence rule owned by
 // internal/leaflib/cfgfile. It is a no-op when cfg.configFile == "".
-func applyConfigFile(cfg *config) error {
+func applyConfigFile(cfg *config, visited map[string]bool) error {
 	if cfg.configFile == "" {
 		return nil
 	}
-
-	visited := cfgfile.VisitedFlags(flag.CommandLine)
 
 	var fc fileConfig
 	if err := cfgfile.Decode(cfg.configFile, &fc); err != nil {
@@ -701,15 +706,6 @@ func envOrDuration(key string, def time.Duration) time.Duration {
 	if v := os.Getenv(key); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			return d
-		}
-	}
-	return def
-}
-
-func envOrFloat64(key string, def float64) float64 {
-	if v := os.Getenv(key); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			return f
 		}
 	}
 	return def

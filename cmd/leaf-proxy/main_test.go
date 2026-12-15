@@ -32,11 +32,11 @@ type precedenceCase struct {
 	check func(t *testing.T, cfg config)
 }
 
-// runPrecedenceCase resets flag.CommandLine to a fresh FlagSet and
+// loadPrecedenceCase resets flag.CommandLine to a fresh FlagSet and
 // save/restores os.Args + flag.CommandLine around loadConfig(), since
 // loadConfig registers its flags on the package-level flag.CommandLine via
 // flag.StringVar/flag.BoolVar/etc.
-func runPrecedenceCase(t *testing.T, tc precedenceCase) {
+func loadPrecedenceCase(t *testing.T, tc precedenceCase) (config, error) {
 	t.Helper()
 
 	oldArgs := os.Args
@@ -58,11 +58,18 @@ func runPrecedenceCase(t *testing.T, tc precedenceCase) {
 	}
 	os.Args = args
 
+	t.Setenv("LEAF_PROXY_CONFIG_FILE", "")
+	t.Setenv("LEAF_PROXY_DEV_FEE_PERCENT", "")
 	for k, v := range tc.env {
 		t.Setenv(k, v)
 	}
 
-	cfg, err := loadConfig()
+	return loadConfig()
+}
+
+func runPrecedenceCase(t *testing.T, tc precedenceCase) {
+	t.Helper()
+	cfg, err := loadPrecedenceCase(t, tc)
 	if err != nil {
 		t.Fatalf("loadConfig() returned unexpected error: %v", err)
 	}
@@ -447,6 +454,12 @@ func TestLoadConfig_DefaultUpstreamAgentIdentifiesAsXMRNodeProxy(t *testing.T) {
 // pre-configured 1% donation, per DISPATCH_BRIEF.md's explicit
 // instruction; an operator must explicitly opt OUT via 0).
 func TestLoadConfig_DevFeePercentPrecedenceAndDefault(t *testing.T) {
+	checkZero := func(t *testing.T, cfg config) {
+		t.Helper()
+		if cfg.devFeePercent != 0 {
+			t.Errorf("devFeePercent = %v, want disabled", cfg.devFeePercent)
+		}
+	}
 	cases := []precedenceCase{
 		{
 			name: "dev-fee-percent/default",
@@ -476,14 +489,29 @@ func TestLoadConfig_DevFeePercentPrecedenceAndDefault(t *testing.T) {
 			},
 		},
 		{
-			name: "dev-fee-percent/flag-only",
-			args: []string{"-dev-fee-percent=0"},
-			toml: `dev_fee_percent = 2.5`,
-			check: func(t *testing.T, cfg config) {
-				if cfg.devFeePercent != 0 {
-					t.Errorf("devFeePercent = %v, want flag value %v (flag must beat env absence and file; also proves an operator can explicitly opt OUT via 0 despite the non-zero default)", cfg.devFeePercent, 0.0)
-				}
-			},
+			name:  "dev-fee-percent/flag-only",
+			args:  []string{"-dev-fee-percent=0"},
+			toml:  `dev_fee_percent = 2.5`,
+			check: checkZero,
+		},
+		{
+			name:  "dev-fee-percent/empty-env-keeps-file-zero",
+			toml:  `dev_fee_percent = 0`,
+			env:   map[string]string{"LEAF_PROXY_DEV_FEE_PERCENT": ""},
+			check: checkZero,
+		},
+		{
+			name:  "dev-fee-percent/env-zero-overrides-file",
+			toml:  `dev_fee_percent = 100`,
+			env:   map[string]string{"LEAF_PROXY_DEV_FEE_PERCENT": "0"},
+			check: checkZero,
+		},
+		{
+			name:  "dev-fee-percent/flag-zero-overrides-bad-env",
+			args:  []string{"-dev-fee-percent=0"},
+			env:   map[string]string{"LEAF_PROXY_DEV_FEE_PERCENT": "off"},
+			toml:  `dev_fee_percent = 2.5`,
+			check: checkZero,
 		},
 		{
 			name: "dev-fee-percent/flag-env-file-all-set",
@@ -504,36 +532,41 @@ func TestLoadConfig_DevFeePercentPrecedenceAndDefault(t *testing.T) {
 	}
 }
 
-// TestLoadConfig_DevFeePercentInvalidRangeFailsFast is the required
-// brief test: an out-of-[0,100]-range -dev-fee-percent must fail
-// config validation at startup (loadConfig returning a non-nil,
-// clearly-worded error), never silently clamp or accept it.
+// A malformed environment value used to silently re-enable the 1% default
+// even when the file explicitly disabled the fee.
 func TestLoadConfig_DevFeePercentInvalidRangeFailsFast(t *testing.T) {
-	cases := []struct {
-		name string
-		args []string
-	}{
+	cases := []precedenceCase{
 		{name: "negative", args: []string{"-dev-fee-percent=-1"}},
 		{name: "above-100", args: []string{"-dev-fee-percent=100.01"}},
 		{name: "way-above-100", args: []string{"-dev-fee-percent=1000"}},
+		{name: "flag-malformed", args: []string{"-dev-fee-percent=off"}},
+		{name: "flag-nan", args: []string{"-dev-fee-percent=NaN"}},
+		{name: "flag-inf", args: []string{"-dev-fee-percent=+Inf"}},
+		{name: "file-nan", toml: `dev_fee_percent = nan`},
+		{name: "file-inf", toml: `dev_fee_percent = -inf`},
+		{name: "env-without-file", env: map[string]string{"LEAF_PROXY_DEV_FEE_PERCENT": "off"}},
+	}
+	for _, value := range []string{"off", "false", " ", "NaN", "+Inf", "-Inf", "1e999", "101"} {
+		cases = append(cases, precedenceCase{
+			name: "env-" + value,
+			env:  map[string]string{"LEAF_PROXY_DEV_FEE_PERCENT": value},
+			toml: `dev_fee_percent = 0`,
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			oldArgs := os.Args
-			oldCommandLine := flag.CommandLine
-			t.Cleanup(func() {
-				os.Args = oldArgs
-				flag.CommandLine = oldCommandLine
-			})
-			flag.CommandLine = flag.NewFlagSet("leaf-proxy-test", flag.ContinueOnError)
-			os.Args = append([]string{"leaf-proxy"}, tc.args...)
-
-			_, err := loadConfig()
+			cfg, err := loadPrecedenceCase(t, tc)
 			if err == nil {
-				t.Fatalf("loadConfig() with args %v: expected a validation error, got nil", tc.args)
+				t.Fatalf("loadConfig() accepted invalid fee as %v%%", cfg.devFeePercent)
 			}
-			if !strings.Contains(err.Error(), "dev-fee-percent") {
-				t.Errorf("loadConfig() error = %q, want it to mention -dev-fee-percent so an operator can tell what's wrong", err.Error())
+			key := "dev-fee-percent"
+			if tc.env != nil {
+				key = "LEAF_PROXY_DEV_FEE_PERCENT"
+			} else if tc.toml != "" {
+				key = "dev_fee_percent"
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("loadConfig() error = %q, want it to mention %s", err.Error(), key)
 			}
 		})
 	}
